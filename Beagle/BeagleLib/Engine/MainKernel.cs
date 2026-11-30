@@ -1,4 +1,5 @@
-﻿using BeagleLib.Engine.FitFunc;
+﻿using BeagleLib.Agent;
+using BeagleLib.Engine.FitFunc;
 using BeagleLib.Util;
 using BeagleLib.VM;
 using ILGPU;
@@ -92,7 +93,8 @@ public static class MainKernel
                     double rSquared = 0f;
                     if (denominator != 0.0) rSquared = sxy * sxy / denominator;
                     int mismatches = (int)numberOfExperiments - validCount - invalidMatchCount;
-                    score = (int)Math.Round(BConfig.MaxScore * validCount * rSquared * rSquared * rSquared * rSquared) - BConfig.MaxScore * (mismatches - invalidMatchCount);
+                    var rSquared2 = rSquared * rSquared;
+                    score = (int)Math.Round(BConfig.MaxScore * validCount * rSquared2 * rSquared2) - BConfig.MaxScore * (mismatches - invalidMatchCount);
                 }
                 else
                 {
@@ -184,7 +186,8 @@ public static class MainKernel
 
             //        //r can range from 0 to 1
             //        //punishment is based on the percentage of mismatches, number of experiments cancels out
-            //        score = (int)(BConfig.MaxScore * (numberOfExperiments - (count[0] + count[1])) * rSquared * rSquared) - BConfig.MaxScore * (count[0] - count[1]);
+            //        var rSquared2 = rSquared * rSquared;
+            //        score = (int)(BConfig.MaxScore * (numberOfExperiments - (count[0] + count[1])) * rSquared2 * rSquared2) - BConfig.MaxScore * (count[0] - count[1]);
             //    }
             //    else
             //    {
