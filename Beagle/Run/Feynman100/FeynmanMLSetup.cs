@@ -21,9 +21,15 @@ public abstract class FeynmanMLSetup : MLSetup
     //}
     public sealed override int TargetColonySize(int generation)
     {
-        if (generation < 20) return 5_000_000;
-        if (generation >= 1000 && generation % 1000 < 50) return 25_000_000;
-        
+        if (generation < 5000)
+        {
+            if (generation % 2000 < 20) return 5_000_000;
+        }
+        else
+        {
+            if (generation % 1000 < 50) return 25_000_000;
+        }
+
         return 300_000;
     }
 
