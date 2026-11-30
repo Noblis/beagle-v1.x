@@ -94,7 +94,7 @@ public static class MainKernel
                     if (denominator != 0.0) rSquared = sxy * sxy / denominator;
                     int mismatches = (int)numberOfExperiments - validCount - invalidMatchCount;
                     var rSquared2 = rSquared * rSquared;
-                    score = (int)Math.Round(BConfig.MaxScore * validCount * rSquared2 * rSquared2 * rSquared) - BConfig.MaxScore * (mismatches - invalidMatchCount);
+                    score = (int)Math.Round(BConfig.MaxScore * validCount * rSquared2 * rSquared2) - BConfig.MaxScore * (mismatches - invalidMatchCount);
                 }
                 else
                 {
@@ -291,7 +291,7 @@ public static class MainKernel
                 //r can range from 0 to 1
                 //punishment is based on the percentage of mismatches, number of experiments cancels out
                 var rSquared2 = rSquared * rSquared;
-                score = (int)Math.Round(BConfig.MaxScore * (MLSetup.Current.ExperimentsPerGeneration - count0 - count1) * rSquared2 * rSquared2 *rSquared) - BConfig.MaxScore * (count0 - count1);
+                score = (int)Math.Round(BConfig.MaxScore * (MLSetup.Current.ExperimentsPerGeneration - count0 - count1) * rSquared2 * rSquared2) - BConfig.MaxScore * (count0 - count1);
             }
             else
             {
