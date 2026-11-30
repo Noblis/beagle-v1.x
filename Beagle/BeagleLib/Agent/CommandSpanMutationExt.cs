@@ -62,7 +62,10 @@ public static class CommandSpanMutationExt
 
         var stackAtAddr = me.GetStackAt(addr);
 
-        var mutationType = (MutationTypeEnum)Rnd.Random.Next(3);
+        //var mutationType = (MutationTypeEnum)Rnd.Random.Next(3);
+        var mutationType = MutationTypeEnum.Replace;
+        if (Rnd.Random.Next(100) < 50) mutationType = MutationTypeEnum.Insert;
+        else if (Rnd.Random.Next(100) < 20) mutationType = MutationTypeEnum.Delete;
         if (addr == 0)
         {
             mutationType = MutationTypeEnum.Replace;
