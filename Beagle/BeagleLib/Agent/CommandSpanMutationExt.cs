@@ -1,4 +1,5 @@
-﻿using System.Diagnostics;
+﻿using System.ComponentModel.Design;
+using System.Diagnostics;
 using BeagleLib.Engine;
 using BeagleLib.Util;
 using BeagleLib.VM;
@@ -13,7 +14,8 @@ public static class CommandSpanMutationExt
         var randomPct = Rnd.Random.Next(100);
 
         int mutationsCount;
-        if (randomPct < 33) mutationsCount = 1; // 33%
+        if (randomPct < 1) return;
+        else if (randomPct < 33) mutationsCount = 1; // 33%
         else if (randomPct < 55) mutationsCount = 2; // 22%
         else if (randomPct < 70) mutationsCount = 3; // 15%
         else if (randomPct < 80) mutationsCount = 4; // 10%
@@ -82,7 +84,7 @@ public static class CommandSpanMutationExt
 
         if (mutationType == MutationTypeEnum.Delete)
         {
-            if (Rnd.Random.Next(100) < 100) // large delete
+            if (Rnd.Random.Next(100) < 80) // large delete
             {
                 var commandAtAddr = me[addr];
                 var opProps = commandAtAddr.Operation.GetOperationProperties();
@@ -298,7 +300,7 @@ public static class CommandSpanMutationExt
                 #endif
                 return 0;
             }
-            else if (length > BConfig.MaxScriptLength - 10 || Rnd.Random.Next(100) < 20) //small delete (we force it if within 10 commands from MaxScriptLength
+            else if (length > BConfig.MaxScriptLength - 10 || Rnd.Random.Next(100) < 50) //small delete (we force it if within 10 commands from MaxScriptLength
             {
                 var commandAtAddr = me[addr];
 
@@ -489,7 +491,7 @@ public static class CommandSpanMutationExt
             if (commandAtAddr.Operation == OpEnum.Copy) return 0;
 
             //60% chance to modify existing const
-            if (commandAtAddr.Operation == OpEnum.Const && Rnd.Random.Next(100) < 60) 
+            if (commandAtAddr.Operation == OpEnum.Const && Rnd.Random.Next(100) < 60)
             {
                 var rnd = Rnd.Random.Next(100);
 
@@ -516,33 +518,40 @@ public static class CommandSpanMutationExt
                 else if (rnd > 50) //10%
                 {
                     // +/- NextDouble(0.1)
-                    me[addr] = new Command(OpEnum.Const, commandAtAddr.ConstValue + (float)(Rnd.Random.NextDouble() * 0.2 - 0.1));
+                    me[addr] = new Command(OpEnum.Const,
+                        commandAtAddr.ConstValue + (float)(Rnd.Random.NextDouble() * 0.2 - 0.1));
                 }
-                else if (rnd > 25) //25%
+                else if (rnd > 40) //10%
                 {
-                    me[addr] = new Command(OpEnum.Const, commandAtAddr.ConstValue * (Rnd.Random.NextSingle() * 0.5f + 1f));
+                    me[addr] = new Command(OpEnum.Const, MathF.Round(commandAtAddr.ConstValue));
+                }
+                else if (rnd > 20) //20%
+                {
+                    me[addr] = new Command(OpEnum.Const,
+                        commandAtAddr.ConstValue * (Rnd.Random.NextSingle() * 0.5f + 1f));
                 }
                 else //25%
                 {
-                    me[addr] = new Command(OpEnum.Const, commandAtAddr.ConstValue / (Rnd.Random.NextSingle() * 0.5f + 1f));
+                    me[addr] = new Command(OpEnum.Const,
+                        commandAtAddr.ConstValue / (Rnd.Random.NextSingle() * 0.5f + 1f));
                 }
 
-                #if DEBUG
+#if DEBUG
                 me.VerifyScriptValid(length, true);
-                #endif
+#endif
 
                 return 0;
             }
 
             //5% chance to keep load command and modify load variable
-            if (commandAtAddr.Operation == OpEnum.Load && Rnd.Random.Next(100) < 5) 
+            if (commandAtAddr.Operation == OpEnum.Load && Rnd.Random.Next(100) < 5)
             {
                 me[addr] = Command.CreateRandomLoad(inputsCount);
 
 
-                #if DEBUG
+#if DEBUG
                 me.VerifyScriptValid(length, true);
-                #endif
+#endif
 
                 return 0;
             }
@@ -555,24 +564,84 @@ public static class CommandSpanMutationExt
                 me[addr] = newFirstCommand;
 
 
-                #if DEBUG
+#if DEBUG
                 me.VerifyScriptValid(length, true);
-                #endif
+#endif
 
                 return 0;
             }
-            
+
             var maxCopyIdx = me.GetMaxCopyIdx(length);
-            
-            var newCommand = Command.CreateRandom(inputsCount, maxCopyIdx, null, stackAtAddr, allowedOperations, allowedAdjunctOperationsCount);
+
+            var newCommand = Command.CreateRandom(inputsCount, maxCopyIdx, null, stackAtAddr, allowedOperations,
+                allowedAdjunctOperationsCount);
 
             stackCount = newCommand.StackEffect - commandAtAddr.StackEffect;
             compensatingAddr = addr + 1;
             newStackSize = stackAtAddr + stackCount;
 
-            if (newStackSize < 1) return 0;
+            // The current mechanism is strange when stack count is negative since it adds new stuff to the right of the new op
+            // further, it just fails anytime there isn't enough to consume to the left. 
 
+            //if (newStackSize < 1) return 0;
             int adjunctCommandCount;
+
+            if (newStackSize < 1 || (Rnd.Random.Next(10) < 9 && stackCount < 0))
+            {
+                compensatingAddr = addr;
+
+                //Special handling for replacing paste
+                if (commandAtAddr.Operation == OpEnum.Paste)
+                {
+                    var idx = commandAtAddr.Idx;
+                    var copyAddr = me.GetCopyAddr(idx, addr);
+
+                    Debug.Assert(addr > copyAddr);
+                    me[addr] = newCommand;
+                    me.RemoveAt(ref length, copyAddr);
+                    adjunctCommandCount = me.InsertAdjunctCommandIfNeeded(ref length, newCommand, addr - 1);
+
+//                    if (stackCount == 0)
+//                    {
+//#if DEBUG
+//                    me.VerifyScriptValid(length, true);
+//#endif
+
+//                        return -1;
+//                    }
+
+                    addrDelta = -1 + me.InsertRandomAt(ref length, compensatingAddr-1, -stackCount, /*newStackSize*/-stackCount+1, inputsCount, allowedOperations, allowedAdjunctOperationsCount) + adjunctCommandCount;
+
+#if DEBUG
+                me.VerifyScriptValid(length, true);
+#endif
+
+                    return addrDelta;
+                }
+
+                me[addr] = newCommand;
+                adjunctCommandCount = me.InsertAdjunctCommandIfNeeded(ref length, newCommand, addr);
+                if (adjunctCommandCount > 0) compensatingAddr++;
+
+//                if (stackCount == 0)
+//                {
+//#if DEBUG
+//                me.VerifyScriptValid(length, true);
+//#endif
+
+//                    return 0;
+//                }
+
+                addrDelta = me.InsertRandomAt(ref length, compensatingAddr, -stackCount, /*newStackSize*/-stackCount+1, inputsCount, allowedOperations, allowedAdjunctOperationsCount) + adjunctCommandCount;
+
+#if DEBUG
+            me.VerifyScriptValid(length, true);
+#endif
+
+                return addrDelta;
+            }
+
+            if (newStackSize < 1) return 0;
 
             //Special handling for replacing paste
             if (commandAtAddr.Operation == OpEnum.Paste)
@@ -638,7 +707,13 @@ public static class CommandSpanMutationExt
             compensatingAddr = addr + 1;
             newStackSize = stackAtAddr + stackCount;
 
-            if (newStackSize < 1) return 0;
+            //if (newStackSize < 1) return 0;
+
+            if (newStackSize < 1 || (stackCount < 0 && Rnd.Random.Next(10) < 9))
+            {
+                compensatingAddr = addr;
+                newStackSize = -stackCount + 1;
+            }
 
             me.Insert(ref length, addr, newCommand);
             var adjunctCommandCount = me.InsertAdjunctCommandIfNeeded(ref length, newCommand, addr);

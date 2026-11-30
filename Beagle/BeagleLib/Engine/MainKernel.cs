@@ -1,4 +1,5 @@
-﻿using BeagleLib.Engine.FitFunc;
+﻿using BeagleLib.Agent;
+using BeagleLib.Engine.FitFunc;
 using BeagleLib.Util;
 using BeagleLib.VM;
 using ILGPU;
@@ -92,7 +93,8 @@ public static class MainKernel
                     double rSquared = 0f;
                     if (denominator != 0.0) rSquared = sxy * sxy / denominator;
                     int mismatches = (int)numberOfExperiments - validCount - invalidMatchCount;
-                    score = (int)(BConfig.MaxScore * validCount * rSquared * rSquared) - BConfig.MaxScore * (mismatches - invalidMatchCount);
+                    var rSquared2 = rSquared * rSquared;
+                    score = (int)Math.Round(BConfig.MaxScore * validCount * rSquared2 * rSquared2) - BConfig.MaxScore * (mismatches - invalidMatchCount);
                 }
                 else
                 {
@@ -184,7 +186,8 @@ public static class MainKernel
 
             //        //r can range from 0 to 1
             //        //punishment is based on the percentage of mismatches, number of experiments cancels out
-            //        score = (int)(BConfig.MaxScore * (numberOfExperiments - (count[0] + count[1])) * rSquared * rSquared) - BConfig.MaxScore * (count[0] - count[1]);
+            //        var rSquared2 = rSquared * rSquared;
+            //        score = (int)(BConfig.MaxScore * (numberOfExperiments - (count[0] + count[1])) * rSquared2 * rSquared2) - BConfig.MaxScore * (count[0] - count[1]);
             //    }
             //    else
             //    {
@@ -207,5 +210,117 @@ public static class MainKernel
             if (Group.IsFirstThread) rewards[organismIdx] = total;
         }
     }
+    #endregion
+
+    #region CPU-version Kernel
+    public static void UpdateOrganismScoreByAveraging<TFitFunc>(Organism me, float[][] inputsArray, float[] correctOutputs, TFitFunc fitFunc) where TFitFunc : struct, IFitFunc
+    {
+        int score = 0;
+
+        //We want to call this method in multi-threaded way, so we don't want nested multi-threading here and use a normal array
+        if (_myOutputs == null) _myOutputs = new double[MLSetup.Current.ExperimentsPerGeneration];
+        for (var experiment = 0; experiment < MLSetup.Current.ExperimentsPerGeneration; experiment++)
+        {
+            _myOutputs[experiment] = ThreadStaticCodeMachine.Instance.RunCommands(inputsArray[experiment], me.Commands);
+        }
+
+        if (fitFunc.UseCorrelationFit)
+        {
+            //calculate output mean
+            double outputsMean0 = 0;
+            double outputsMean1 = 0;
+            int count0 = 0;
+            int count1 = 0;
+            for (var experiment = 0; experiment < MLSetup.Current.ExperimentsPerGeneration; experiment++)
+            {
+                var output = _myOutputs[experiment];
+                var correctOutput = correctOutputs[experiment];
+
+                //valid/invalid outputs
+                var isOutputValid = output.IsValidNumber();
+                var isCorrectOutputValid = correctOutput.IsValidNumber();
+
+                if (isOutputValid && isCorrectOutputValid)
+                {
+                    count0++;
+                    outputsMean0 += output;
+                    outputsMean1 += correctOutput;
+                }
+            }
+            if (count0 != 0)
+            {
+                outputsMean0 /= count0;
+                outputsMean1 /= count0;
+            }
+            count0 = 0;
+
+            //calculate score
+            var sums = new double[3];
+            for (var experiment = 0; experiment < MLSetup.Current.ExperimentsPerGeneration; experiment++)
+            {
+                var output = _myOutputs[experiment];
+                var correctOutput = correctOutputs[experiment];
+
+                //valid/invalid outputs
+                var isOutputValid = output.IsValidNumber();
+                var isCorrectOutputValid = correctOutput.IsValidNumber();
+
+                if (isOutputValid && isCorrectOutputValid)
+                {
+                    //if both output and correct output are valid
+                    var outputDeltaVsMean = output - outputsMean0;
+                    var correctOutputDeltaVsMean = correctOutput - outputsMean1;
+                    sums[0] += outputDeltaVsMean * correctOutputDeltaVsMean;
+                    sums[1] += outputDeltaVsMean * outputDeltaVsMean;
+                    sums[2] += correctOutputDeltaVsMean * correctOutputDeltaVsMean;
+                }
+                else
+                {
+                    //if at least one of the outputs is invalid we end up here, XOR returns true if values are different
+                    if (isOutputValid ^ isCorrectOutputValid) count0++; //if they are different
+                    else count1++; //if they are the same
+                }
+            }
+
+            if (sums[0].IsValidNumber() && sums[1].IsValidNumber() && sums[2].IsValidNumber())
+            {
+                var denominator = sums[1] * sums[2];
+                double rSquared = 0;
+                if (denominator != 0) rSquared = sums[0] * sums[0] / denominator;
+
+                //r can range from 0 to 1
+                //punishment is based on the percentage of mismatches, number of experiments cancels out
+                var rSquared2 = rSquared * rSquared;
+                score = (int)Math.Round(BConfig.MaxScore * (MLSetup.Current.ExperimentsPerGeneration - count0 - count1) * rSquared2 * rSquared2) - BConfig.MaxScore * (count0 - count1);
+            }
+            else
+            {
+                score = (int)(-BConfig.MaxScore * MLSetup.Current.ExperimentsPerGeneration);
+            }
+        }
+        else
+        {
+            for (var experiment = 0; experiment < MLSetup.Current.ExperimentsPerGeneration; experiment++)
+            {
+                var output = _myOutputs[experiment];
+                var correctOutput = correctOutputs[experiment];
+
+                //valid/invalid outputs
+                var isOutputValid = output.IsValidNumber();
+                var isCorrectOutputValid = correctOutput.IsValidNumber();
+
+                //if (isOutputValid && isCorrectOutputValid) Interlocked.Add(ref score, fitFunc.FitFunction(output, correctOutput));
+                //else Interlocked.Add(ref score, fitFunc.FitFunctionIfInvalid(isOutputValid, isCorrectOutputValid));
+
+                if (isOutputValid && isCorrectOutputValid) score += fitFunc.FitFunction((float)output, correctOutput);
+                else score += fitFunc.FitFunctionIfInvalid(isOutputValid, isCorrectOutputValid);
+            }
+        }
+
+        me.Score = checked((int)(((long)me.Score * me.ScoreRecalcCount + score) / ((long)me.ScoreRecalcCount + 1)));
+        me.ScoreRecalcCount++;
+    }
+
+    [ThreadStatic] private static double[]? _myOutputs;
     #endregion
 }

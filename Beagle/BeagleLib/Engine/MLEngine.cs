@@ -631,7 +631,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                                 var crossoverPartnerIdx = Rnd.Random.Next(_crossoverPartnersCount);
                                 Organism child;
                                 //_newbornOrganisms[idx] = organism.ProduceCrossoverChild(_crossoverPartners[crossoverPartnerIdx]!);
-                                if (Rnd.Random.Next(100) < 50)//2)
+                                if (Rnd.Random.Next(100) < 10)
                                 {
                                     child = organism.ProduceCrossoverChild(organism);
                                 }
@@ -640,7 +640,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                                     child =
                                         _crossoverPartners[crossoverPartnerIdx]!.ProduceCrossoverChild(organism);
 
-                                if (Rnd.Random.Next(2) < 1 && child != null)
+                                if (Rnd.Random.Next(4) < 1 && child != null)
                                 {
                                     _newbornOrganisms[idx] = child!.ProduceMutatedChild((byte)_inputLabels.Length,
                                         _allowedOperations, _allowedAdjunctOperationsCount);
@@ -662,14 +662,14 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                     }
                     while (pctProb > 0);
                 });
-                for (int elites = 0; elites < _organismsCount; elites++)
-                {
-                    if (_organisms[elites]!.IsInParetoFrontZero)
-                    {
-                        var idx = Interlocked.Increment(ref _newbornOrganismsCount);
-                        _newbornOrganisms[idx] = Organism.CreateByCopyingCommandsFromPartOfSpan(_organisms[elites]!.Commands, _organisms[elites]!.Commands.Length);
-                    }
-                }
+                //for (int elites = 0; elites < _organismsCount; elites++)
+                //{
+                //    if (_organisms[elites]!.IsInParetoFrontZero)
+                //    {
+                //        var idx = Interlocked.Increment(ref _newbornOrganismsCount);
+                //        _newbornOrganisms[idx] = Organism.CreateByCopyingCommandsFromPartOfSpan(_organisms[elites]!.Commands, _organisms[elites]!.Commands.Length);
+                //    }
+                //}
                 //move current colony into dead pool and null the _organisms array
                 Parallel.For(0, _organismsCount, i =>
                 {
@@ -1571,7 +1571,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
     public bool _turboParetoSearch = false;             //toggle for extreme greedy Pareto front search
     #pragma warning restore IDE0044
 
-    public const int ParetoMicrocosmSize = 100;                //toggle for different sample sizes
+    public const int ParetoMicrocosmSize = 400;//100;                //toggle for different sample sizes
     public const int CrossoverLayerThreshold = 3;       //change the number of layers used for monte-carlo elite pareto pool 
     public const int CrossoverPartnerPoolSize = 10_000; //size of monte-carlo elite pareto pool
 
