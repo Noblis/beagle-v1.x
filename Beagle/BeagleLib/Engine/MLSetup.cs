@@ -64,7 +64,7 @@ public abstract class MLSetup
     public virtual long TotalBirthsToResetColonyIfNoProgress => 10_000_000_000;
 
     public virtual bool RemoveRedundantCommandsAfterMutation => true;
-    public virtual double CrossoverRate => 0.3;    
+    public virtual double CrossoverRate => 0.3;//0.3;    
     #endregion
 
     #region Settings Proprties

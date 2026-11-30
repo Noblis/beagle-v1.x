@@ -1571,7 +1571,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
     public bool _turboParetoSearch = false;             //toggle for extreme greedy Pareto front search
     #pragma warning restore IDE0044
 
-    public const int ParetoMicrocosmSize = 400;//100;                //toggle for different sample sizes
+    public const int ParetoMicrocosmSize = 100;//100;                //toggle for different sample sizes
     public const int CrossoverLayerThreshold = 3;       //change the number of layers used for monte-carlo elite pareto pool 
     public const int CrossoverPartnerPoolSize = 10_000; //size of monte-carlo elite pareto pool
 

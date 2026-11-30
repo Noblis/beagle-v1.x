@@ -300,7 +300,7 @@ public static class CommandSpanMutationExt
                 #endif
                 return 0;
             }
-            else if (length > BConfig.MaxScriptLength - 10 || Rnd.Random.Next(100) < 50) //small delete (we force it if within 10 commands from MaxScriptLength
+            else if (length > BConfig.MaxScriptLength - 10 || Rnd.Random.Next(100) < 100) //small delete (we force it if within 10 commands from MaxScriptLength
             {
                 var commandAtAddr = me[addr];
 
@@ -489,6 +489,7 @@ public static class CommandSpanMutationExt
 
             //we don't modify adjunct copy operations directly
             if (commandAtAddr.Operation == OpEnum.Copy) return 0;
+            // ToDo: maybe move copy to new address?
 
             //60% chance to modify existing const
             if (commandAtAddr.Operation == OpEnum.Const && Rnd.Random.Next(100) < 60)
@@ -601,14 +602,14 @@ public static class CommandSpanMutationExt
                     me.RemoveAt(ref length, copyAddr);
                     adjunctCommandCount = me.InsertAdjunctCommandIfNeeded(ref length, newCommand, addr - 1);
 
-//                    if (stackCount == 0)
-//                    {
-//#if DEBUG
-//                    me.VerifyScriptValid(length, true);
-//#endif
+                    if (stackCount == 0)
+                    {
+#if DEBUG
+                    me.VerifyScriptValid(length, true);
+#endif
 
-//                        return -1;
-//                    }
+                        return -1;
+                    }
 
                     addrDelta = -1 + me.InsertRandomAt(ref length, compensatingAddr-1, -stackCount, /*newStackSize*/-stackCount+1, inputsCount, allowedOperations, allowedAdjunctOperationsCount) + adjunctCommandCount;
 
@@ -623,14 +624,14 @@ public static class CommandSpanMutationExt
                 adjunctCommandCount = me.InsertAdjunctCommandIfNeeded(ref length, newCommand, addr);
                 if (adjunctCommandCount > 0) compensatingAddr++;
 
-//                if (stackCount == 0)
-//                {
-//#if DEBUG
-//                me.VerifyScriptValid(length, true);
-//#endif
+                if (stackCount == 0)
+                {
+#if DEBUG
+                me.VerifyScriptValid(length, true);
+#endif
 
-//                    return 0;
-//                }
+                    return 0;
+                }
 
                 addrDelta = me.InsertRandomAt(ref length, compensatingAddr, -stackCount, /*newStackSize*/-stackCount+1, inputsCount, allowedOperations, allowedAdjunctOperationsCount) + adjunctCommandCount;
 
