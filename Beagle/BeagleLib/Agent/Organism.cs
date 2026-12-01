@@ -8,11 +8,6 @@ using BeagleLib.Util;
 using BeagleLib.VM;
 using MathNet.Numerics;
 using Newtonsoft.Json;
-using Command = BeagleLib.VM.Command;
-using Output = BeagleLib.Util.Output;
-
-//using Command = BeagleLib.VM.Command;
-//using Output = BeagleLib.Util.Output;
 
 namespace BeagleLib.Agent;
 
@@ -27,7 +22,11 @@ public class Organism
 
         //mutationCommands.Add(ref mutationCommandsLength, Command.CreateRandomLoad(inputsCount));
         mutationCommands.Add(ref mutationCommandsLength, Command.CreateRandomLoadOrConst(inputsCount));
-        mutationCommands.Mutate(ref mutationCommandsLength, inputsCount, allowedOperations, allowedAdjunctOperationsCount);
+        var mutationRepetition = Rnd.Random.Next(100);
+        for (var i = 0; i < mutationRepetition; i++)
+        {
+            mutationCommands.Mutate(ref mutationCommandsLength, inputsCount, allowedOperations, allowedAdjunctOperationsCount);
+        }
         var result = CreateByCopyingCommandsFromPartOfSpan(mutationCommands, mutationCommandsLength);
 
         return result;
@@ -111,8 +110,6 @@ public class Organism
         organism._offset = Offset;
 
         organism.Score = Score;
-        organism.TaxedScore = TaxedScore;
-        organism._asr = _asr;
 
         return organism;
     }
@@ -312,11 +309,13 @@ public class Organism
     protected void ResetPropertiesForNewOrganism()
     {
         LinearRegressionDone = false;
+
         _scale = 1;
         _offset = 0;
 
-        Score = TaxedScore = 0;
-        _asr = null;
+        Score = 0;
+
+        Layer = -1000;
     }
 
     static Organism()
@@ -330,7 +329,7 @@ public class Organism
     public string ToString(string[] inputLabels)
     {
         _sb.Clear();
-        _sb.Append($"Length: {Commands.Length} TaxedScore: {TaxedScore}: Score: {Score} | ");
+        _sb.Append($"Length: {Commands.Length} Score: {Score} Layer: {Layer} | ");
         for (var addr = 0; addr < Commands.Length; addr++)
         {
             _sb = Commands[addr].AppendToStringBuilder(inputLabels, _sb);
@@ -341,7 +340,7 @@ public class Organism
     public override string ToString()
     {
         _sb.Clear();
-        _sb.Append($"Length: {Commands.Length} TaxedScore: {TaxedScore}: Score: {Score} | ");
+        _sb.Append($"Length: {Commands.Length} Score: {Score} Layer {Layer} | ");
         for (var addr = 0; addr < Commands.Length; addr++)
         {
             _sb.Append($"{Commands[addr].ToString()}; ");
@@ -378,6 +377,36 @@ public class Organism
         mutationCommands.Mutate(ref mutationCommandsLength, inputsCount, allowedOperations, allowedAdjunctOperationsCount);
         return CreateByCopyingCommandsFromPartOfSpan(mutationCommands, mutationCommandsLength);
     }
+
+    public Organism? ProduceCrossoverChild(Organism partner)
+    {
+        Debug.Assert(partner.IsLayerInitialized);
+
+        Span<Command> crossoverCommands = stackalloc Command[BConfig.MaxScriptLength];
+        var myCommandsLength = Commands.Length;
+
+        Commands.CopyTo(crossoverCommands);
+
+        #if DEBUG //Verify that it copied correctly
+        if (Commands.Length != myCommandsLength) ReportInvalidScriptAndBreak();
+        
+        for (var i = 0; i < Commands.Length; i++)
+        {
+            // ReSharper disable once CompareOfFloatsByEqualityOperator
+            if (Commands[i].Operation != crossoverCommands[i].Operation ||
+                Commands[i].CommandType == CommandTypeEnum.CommandPlusFloat && Commands[i].ConstValue != crossoverCommands[i].ConstValue ||
+                Commands[i].CommandType == CommandTypeEnum.CommandPlusIndex && Commands[i].Idx != crossoverCommands[i].Idx)
+            {
+                ReportInvalidScriptAndBreak();
+            }
+        }
+        #endif
+
+        crossoverCommands.Crossover(ref myCommandsLength, partner);
+        if (myCommandsLength == -1) return null; // returns null if crossover failed
+        return CreateByCopyingCommandsFromPartOfSpan(crossoverCommands, myCommandsLength);
+    }
+
     public IEnumerable<Command> GetFullCommands(float[][] inputsArray, float[] correctOutputs)
     {
         if (MLSetup.IsCorrelationFunctionRun)
@@ -496,7 +525,16 @@ public class Organism
 
         Output.WriteLine("");
     }
-    
+
+    public void PrintRawCommandsWithGenericLabelsWithoutScaleAndOffsetInLine()
+    {
+        for (var addr = 0; addr < Commands.Length; addr++)
+        {
+            _sb.Clear();
+            Output.Write($"{Commands[addr].AppendToStringBuilderWithGenericLabels(_sb)}; ");
+        }
+    }
+
     public string CommandsToJson(float[][] inputsArray, float[] correctOutputs)
     {
         return JsonConvert.SerializeObject(GetFullCommands(inputsArray, correctOutputs));
@@ -522,6 +560,9 @@ public class Organism
             Debug.Assert(organism.Commands.Length == commandsLength);
             organism.ResetPropertiesForNewOrganism();
             
+            Debug.Assert(organism.IsInDeadPool);
+            organism.IsInDeadPool = false;
+            
             return organism;
         }
         
@@ -531,6 +572,7 @@ public class Organism
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void SaveOrganismToDeadPool(Organism organism)
     {
+        organism.IsInDeadPool = true;
         _organismDeadPools[organism.Commands.Length - 1].Push(organism);
     }
 
@@ -545,11 +587,22 @@ public class Organism
             var dblCorrectOutputs = new List<double>();
             var dblOutputs = new List<double>();
 
-            float total;
+            double total;
             int count = 0;
             do
             {
-                if (++count > 10) throw new Exception("Unable to calculate scale and offset in 10 attempts!");
+                if (++count > 10)
+                {
+                    Console.ResetColor();
+                    Output.WriteLine();
+                    Output.WriteLine("------------------------------------------------------------------------------------------------------------------------");
+                    Output.WriteLine("Unable to calculate scale and offset in 10 attempts for following organism (WARNING: code below uses generic labels): ");
+                    PrintRawCommandsWithGenericLabelsWithoutScaleAndOffsetInLine();
+                    Output.WriteLine();
+                    Output.WriteLine("------------------------------------------------------------------------------------------------------------------------");
+                    SetScaleAndOffset(1f, 0f);
+                    return;
+                }
 
                 if (count > 1)
                 {
@@ -575,7 +628,7 @@ public class Organism
                 {
                     if (correctOutputs[i].IsValidNumber())
                     {
-                        var output = new CodeMachine().RunCommands(inputsArray[i], Commands);
+                        var output = ThreadStaticCodeMachine.Instance.RunCommands(inputsArray[i], Commands);
                         if (output.IsValidNumber())
                         {
                             dblCorrectOutputs.Add(correctOutputs[i]);
@@ -585,17 +638,17 @@ public class Organism
                     }
                 }
             } while (dblOutputs.Count != dblCorrectOutputs.Count || dblOutputs.Count < 2);
-            float mean = total / dblOutputs.Count;
+            double mean = total / dblOutputs.Count;
 
             (double, double) lineRegression = Fit.Line(dblOutputs.ToArray(), dblCorrectOutputs.ToArray());
 
-            var offset = (float)lineRegression.Item1.RoundToSignificantDigits(4);
+            var offset = (float)lineRegression.Item1;
             Debug.Assert(offset.IsValidNumber());
-            if (Math.Abs(offset / mean) < 1E-4) offset = 0;
+            if (Math.Abs(offset / mean) < 5E-5) offset = 0;
 
-            var scale = (float)lineRegression.Item2.RoundToSignificantDigits(4);
+            var scale = (float)lineRegression.Item2;
             Debug.Assert(scale.IsValidNumber());
-            if (Math.Abs(scale - 1) < 1E-4) scale = 1;
+            if (Math.Abs(scale - 1) < 5E-5) scale = 1;
 
             SetScaleAndOffset(scale, offset);
         }
@@ -636,18 +689,17 @@ public class Organism
     protected float _offset;
 
     public Command[] Commands { get; protected set; }
-    public int Score { get; set; }
-    public int TaxedScore { get; set; }
 
-    public double ASR
-    {
-        get
-        {
-            _asr ??= Math.Round((double)Score / MLSetup.MaxGenerationScore, 5);
-            return _asr.Value;
-        }
-    }
-    private double? _asr;
+    public int Score { get; set; }
+    public int ScoreRecalcCount { get; set; } = 1;
+    public bool IsRecalculatedMoreThanOnce => ScoreRecalcCount > 1;
+
+    public int Layer { get; set; } = -1;
+
+    public bool IsInParetoFrontZero => Layer == -1;
+    public bool IsLayerInitialized => Layer != -1000;
+
+    public bool IsInDeadPool { get; protected set; }
 
     private static StringBuilder _sb = new(8192); //buffer to build strings
     #endregion

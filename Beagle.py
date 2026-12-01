@@ -25,7 +25,7 @@ class BeagleModel:
         data = np.array(X).T
         for op in expr:
             if "CONST" in op:
-                stack.append(float(op.split(' ')[1]))
+                stack.append(np.float32(op.split(' ')[1]))
             if "LOAD" in op:
                 stack.append(data[int(op.split(':')[1])])
             if "ADD" in op:
@@ -53,26 +53,26 @@ class BeagleModel:
                 stack.append(np.sign(a))
             if "SQUARE" in op:
                 a = stack.pop()
-                stack.append(a ** 2)
+                stack.append(a ** np.float32(2))
             if "CUBE" in op:
                 a = stack.pop()
-                stack.append(a ** 3)
+                stack.append(a ** np.float32(3))
             if "SQRT" in op:
                 a = stack.pop()
-                stack.append(a ** 0.5)
+                stack.append(a ** np.float32(0.5))
             if "CBRT" in op:
                 a = stack.pop()
-                stack.append(a ** (1/3))
+                stack.append(a ** np.float32(1/3))
             if "LN" in op:
                 a = stack.pop()
                 stack.append(np.log(a))
-            if "SIN" in op:
+            if "SIN" in op and "ARCSIN" not in op:
                 a = stack.pop()
                 stack.append(np.sin(a))
-            if "COS" in op:
+            if "COS" in op and "ARCCOS" not in op:
                 a = stack.pop()
                 stack.append(np.cos(a))
-            if "TAN" in op:
+            if "TAN" in op and "ARCTAN" not in op and "TANH" not in op:
                 a = stack.pop()
                 stack.append(np.tan(a))
             if "ARCSIN" in op:
@@ -110,25 +110,34 @@ class BeagleModel:
                 varName = op.split(" ")[1]
                 a = copyPasteDict[varName]
                 stack.append(a)
+            #print("Stack:", stack, "Operation:", op, "CopyPasteDict:", copyPasteDict)
         return stack[0]
 
-    def modelExpression(self, n_features):
+    def modelExpression(self):
         stack = []
         copyPasteDict = {}
         expr = self.expression.split('; ')
-        #if len(self.variableNames) == 0:
         
-        for i in range(n_features):
-            self.variableNames.append(symbols("x" + str(i)))
-        #else:
-        #    for i in range(len(self.variableNames)):
-        #        self.variableNames[i] = symbols(self.variableNames[i])
         
+        if len(self.variableNames) == 0:
+
+            maxVarNum = 0
+            for op in expr:
+                if "LOAD" in op:
+                    varNum = int(op.split(':')[1])
+                    if varNum > maxVarNum:
+                        maxVarNum = varNum
+
+            self.variableNames = [None for _ in range(maxVarNum + 1)]
+            for op in expr:
+                if "LOAD" in op:
+                    self.variableNames[int(op.split(':')[1])] = symbols(str(op.replace(" ",":").split(':')[1]))
+            
         data = self.variableNames
         
         for op in expr:
             if "CONST" in op:
-                stack.append(float(op.split(' ')[1]))
+                stack.append(np.float32(op.split(' ')[1]))
             if "LOAD" in op:
                 stack.append(data[int(op.split(':')[1])])
             if "ADD" in op:
@@ -156,26 +165,26 @@ class BeagleModel:
                 stack.append(sym.sign(a))
             if "SQUARE" in op:
                 a = stack.pop()
-                stack.append(a ** 2)
+                stack.append(a ** np.float32(2))
             if "CUBE" in op:
                 a = stack.pop()
-                stack.append(a ** 3)
+                stack.append(a ** np.float32(3))
             if "SQRT" in op:
                 a = stack.pop()
-                stack.append(a ** 0.5)
+                stack.append(a ** np.float32(0.5))
             if "CBRT" in op:
                 a = stack.pop()
-                stack.append(a ** (1/3))
+                stack.append(a ** np.float32(1/3))
             if "LN" in op:
                 a = stack.pop()
                 stack.append(sym.log(a))
-            if "SIN" in op:
+            if "SIN" in op and "ARCSIN" not in op:
                 a = stack.pop()
                 stack.append(sym.sin(a))
-            if "COS" in op:
+            if "COS" in op and "ARCCOS" not in op:
                 a = stack.pop()
                 stack.append(sym.cos(a))
-            if "TAN" in op:
+            if "TAN" in op and "ARCTAN" not in op and "TANH" not in op:
                 a = stack.pop()
                 stack.append(sym.tan(a))
             if "ARCSIN" in op:
@@ -213,31 +222,31 @@ class BeagleModel:
                 varName = op.split(" ")[1]
                 a = copyPasteDict[varName]
                 stack.append(a)
+            #print("Stack:", stack, "Operation:", op, "CopyPasteDict:", copyPasteDict)
         return stack
             
 class BeagleRegressor:
     """Scikit-learn–compatible wrapper around Beagle's API."""
 
-    def __init__(self, evaluation_limit=300*10**6, pop_size=None, experiments_per_generation=512, evaluations_to_colony_reset=None, run_feynman=None, stop_after_min=None, solution_threshold=None, terminate_on_solution = False, fitness_func = "Corr"):
-        self.evaluation_limit = int(evaluation_limit) if evaluation_limit is not None else None
-        self.pop_size = int(pop_size) if pop_size is not None else None
-        self.experiments_per_generation = int(experiments_per_generation) if experiments_per_generation is not None else None
-        self.evaluations_to_colony_reset = int(evaluations_to_colony_reset) if evaluations_to_colony_reset is not None else None
-        self.stop_after_min = int(stop_after_min) if stop_after_min is not None else None
-        self.run_feynman = int(run_feynman) if run_feynman is not None else None
-        self.fitness_func = str(fitness_func) if fitness_func is not None else "Corr"
-        self.terminate_on_solution = bool(terminate_on_solution)
-        self.solution_threshold = max(min(1.0,float(solution_threshold)),0.0) if solution_threshold is not None else None
-        self.n_features_in_ = None
-        self.feature_names_ = None
-        self.training_curve_ = []
-        self.model = None
-        if (self.pop_size is not None) and (self.pop_size <= 10000):
-            print("Warning: Population size is too small (<=10000) to effectively utilize GPU. This may lead to suboptimal results.")
-        if (self.fitness_func not in ["Corr", "Pt"]):
-            raise ValueError("Invalid fitness function. Must be either 'Corr' or 'Pt'.")
-        if (self.evaluation_limit is None) and (self.time_limit is None):
-            raise ValueError("Runtime is unbounded! Either evaluation_limit or time_limit must be a positive integer.")
+    def __init__(self, evaluation_limit=300*10**6, pop_size=None, pop_size_strategy=[], pop_size_mod=None, experiments_per_generation=None, evaluations_to_colony_reset=None, run_feynman=None, stop_after_min=2, fitness_func = "Corr", variable_names=None, remove_redundand_commands=True):
+            self.evaluation_limit = int(evaluation_limit) if evaluation_limit is not None else None
+            self.pop_size = pop_size if pop_size is not None else None
+            self.pop_size_strategy = pop_size_strategy
+            self.pop_size_mod = int(pop_size_mod) if pop_size_mod is not None else None
+            self.experiments_per_generation = int(experiments_per_generation) if experiments_per_generation is not None else None
+            self.evaluations_to_colony_reset = int(evaluations_to_colony_reset) if evaluations_to_colony_reset is not None else None
+            self.stop_after_min = int(stop_after_min) if stop_after_min is not None else None
+            self.run_feynman = int(run_feynman) if run_feynman is not None else None
+            self.remove_redundand_commands = bool(remove_redundand_commands) if remove_redundand_commands is not None else True
+            self.fitness_func = str(fitness_func) if fitness_func is not None else "Corr"
+            self.variable_names = variable_names
+            self.n_features_in_ = None
+            self.training_curve_ = []
+            self.model = None
+            if (self.fitness_func not in ["Corr", "Pt"]):
+                raise ValueError("Invalid fitness function. Must be either 'Corr' or 'Pt'.")
+            if (self.evaluation_limit is None) and (self.stop_after_min is None):
+                raise ValueError("Runtime is unbounded! Either evaluation_limit or stop_after_min must be a positive integer.")
 
     def _to_input_list(self, X):
         arr = np.array(X, dtype=float)
@@ -417,11 +426,10 @@ public class PythonMLSetup : MLSetup
     }
 """
         code += self._set_input_labels()
-        code += self._set_population_size(pop_size=self.pop_size)
+        code += self._set_population_size(pop_size=self.pop_size, strategy = self.pop_size_strategy, mod=self.pop_size_mod)
         code += self._set_evaluations_to_colony_reset(evaluations_to_colony_reset=self.evaluations_to_colony_reset)
         code += self._set_experiments_per_generation(experiments_per_generation=self.experiments_per_generation)
-        code += self._set_solution_threshold()
-        code += self._set_continue_search_after_solution()
+        code += self._set_remove_redundant_commands()
         code += "\n}"
 
         # export code to .cs file
@@ -461,19 +469,17 @@ public class PythonMLSetup : MLSetup
         return f"""
             \t\tpublic override long TotalBirthsToResetColonyIfNoProgress => {evaluations_to_colony_reset};\n"""
 
-    def _set_continue_search_after_solution(self):
-        if self.terminate_on_solution:
-            return """\t\tpublic override bool KeepOptimizingAfterSolutionFound => false;\n"""
-        return """\t\tpublic override bool KeepOptimizingAfterSolutionFound => true;\n"""
-
-    def _set_solution_threshold(self):
-        if self.solution_threshold is None:
-            return "\t\tpublic override double SolutionFoundASRThreshold => 1.0;\n"
+    def _set_remove_redundant_commands(self):
+        if self.remove_redundand_commands:
+            return "\t\tpublic override bool RemoveRedundantCommands => true;\n"
         return f"""
-            \t\tpublic override double SolutionFoundASRThreshold => {self.solution_threshold};\n"""
+                    \t\tpublic override bool RemoveRedundantCommands => false;\n"""
 
     def _set_input_labels(self):
-        labels = [f"x{i}" for i in range(0, self.n_features_in_)]
+        if self.variable_names is None:
+            labels = [f"x{i}" for i in range(0, self.n_features_in_)]
+        else:
+            labels = [str(label) for label in self.variable_names[:self.n_features_in_]]
         labels = str(labels).replace("'", "\"")
         return f"""
         public override string[] GetInputLabels()

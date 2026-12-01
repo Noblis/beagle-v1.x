@@ -5,11 +5,11 @@ using BeagleLib.Util;
 using BeagleLib.VM;
 using ILGPU;
 using ILGPU.Runtime;
+using ILGPU.Runtime.Cuda;
 using Newtonsoft.Json;
 using System.Diagnostics;
 using System.Runtime;
 using System.Runtime.CompilerServices;
-using ILGPU.Runtime.Cuda;
 using WebMonk;
 
 namespace BeagleLib.Engine;
@@ -27,6 +27,8 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
     #region Constructors & Dispose
     public MLEngine(bool forceCPUAccelerator = false, bool useSingleAccelerator = false, bool useLibDevice = false, IMLEngineNotificationsHandler? mlEngineNotificationsHandler = null)
     {
+        Console.ResetColor();
+        
         //This is to not show ^[ on Linux when escape is pressed early
         //if (Console.KeyAvailable) Console.ReadKey(true);
 
@@ -43,10 +45,15 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
             #endregion
 
             #region Set up Console 
-            Console.ResetColor();
-            Console.CursorVisible = false;
-            Console.Clear();
-            Console.Title = $"Beagle {BConfig.Version}: {MLSetup.Current.Name}-{typeof(TFitFunc).Name}";
+            if (!Console.IsOutputRedirected)
+            {
+                Console.ResetColor();
+
+                Console.CursorVisible = false;
+
+                Console.Clear();
+                Console.Title = $"Beagle {BConfig.Version}: {MLSetup.Current.Name}-{typeof(TFitFunc).Name}";
+            }
             #endregion
 
             #region Set up Json settings
@@ -92,8 +99,8 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
             if (Environment.GetEnvironmentVariable("CUDA_PATH") != null && !forceCPUAccelerator)
             {
                 //https://github.com/m4rs-mt/ILGPU/pull/707
-                if (useLibDevice) _context = Context.Create(builder => builder.Cuda().LibDevice().EnableAlgorithms());
-                else _context = Context.Create(builder => builder.Cuda().EnableAlgorithms());
+                if (useLibDevice) _context = Context.Create(builder => builder.Cuda().LibDevice().EnableAlgorithms().Optimize(OptimizationLevel.O2));
+                else _context = Context.Create(builder => builder.Cuda().EnableAlgorithms().Optimize(OptimizationLevel.O2));
             }
             else
             {
@@ -110,7 +117,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
 
             var acceleratorCount = useSingleAccelerator ? 1 : devices.Length; //this is for benchmarking One vs Multiple GPUs
             if (firstDevice.AcceleratorType == AcceleratorType.CPU) Output.WriteLine($"Running {MLSetup.Current.Name}-{typeof(TFitFunc).Name} exclusively on a CPU using a GPU emulator");
-            else Output.WriteLine($"{Environment.MachineName}: Running {MLSetup.Current.Name}-{typeof(TFitFunc).Name} on {Environment.ProcessorCount} CPU(s) & {acceleratorCount} {devices.First().Name} GPU(s) @ {MLSetup.Current.SolutionFoundASRThreshold:0.00000} target ASR");
+            else Output.WriteLine($"{Environment.MachineName}: Running {MLSetup.Current.Name}-{typeof(TFitFunc).Name} on {Environment.ProcessorCount} CPU(s) & {acceleratorCount} {devices.First().Name} GPU(s)");
 
             _accelerators = new AcceleratorInfo<TFitFunc>[acceleratorCount];
             for (var i = 0; i < _accelerators.Length; i++)
@@ -152,9 +159,19 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
             _organisms = new Organism[MLSetup.Current.OrganismsArraySize];
             _newbornOrganisms = new Organism[MLSetup.Current.OrganismsArraySize];
             _scores = new int[MLSetup.Current.OrganismsArraySize];
-            _taxedScorePercentiles = new int[100];
 
-            using (new ConsoleTimer($"create initial colony of {MLSetup.Current.TargetColonySize(0):N0} organisms", true, ConsoleColor.Blue))
+            //additions for NSGA selection
+            _microcosmOrganisms = new Organism[ParetoMicrocosmSize];
+            //_microcosmOrganismScores = new int[ParetoMicrocosmSize];
+            //_microcosmOrganismLengths = new int[ParetoMicrocosmSize];
+            //_microcosmOrganismLayerNumbers = new int[ParetoMicrocosmSize];
+
+            _perLayerOffspringTargets = new float[ParetoMicrocosmSize];
+            _perLayerSizes = new int[ParetoMicrocosmSize];
+
+            _crossoverPartners = new Organism[CrossoverPartnerPoolSize];
+
+            using (new ConsoleTimer($"creating initial colony of {MLSetup.Current.TargetColonySize(0):N0} organisms", true, ConsoleColor.Blue))
             {
                 //Create new organisms in multithreaded fashion
                 _organismsCount = MLSetup.Current.TargetColonySize(0);
@@ -163,8 +180,25 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                     var newOrganism = Organism.CreateByRandomLoadOrConstCommandThenMutate((byte)_inputLabels.Length, _allowedOperations, _allowedAdjunctOperationsCount);
                     _organisms[i] = newOrganism;
                 });
+                
+                //#if DEBUG
+                ////Calculate length distribution
+                //int[] lengthBuckets = new int[BConfig.MaxScriptLength];
+                //for (var i = 0; i < _organismsCount; i++)
+                //{
+                //    lengthBuckets[_organisms[i]!.Commands.Length]++;
+                //}
+                //Debugger.Break();
+                //#endif
             }
             Output.WriteLine();
+            #endregion
+
+            #region Set up arrays for Adaptive Learning
+            Parallel.For(0, _adaptiveLearningInputs.Length, i =>
+            {
+                _adaptiveLearningInputs[i] = new float[_inputLabels.Length];
+            });
             #endregion
 
             #region Save and set GC latency mode
@@ -186,6 +220,8 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
     #region Methods
     public override void Train(int stopAfterMin = -1, long stopAfterBirths = -1, bool noEscMenu = false, bool benchmarkRun = false)
     {
+        if (stopAfterMin != -1 && OperatingSystem.IsWindows()) Console.Title += $"; stop after {stopAfterMin}";
+
         try
         {
             _showProfilingInfo = benchmarkRun;
@@ -195,12 +231,15 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
             _totalTimeWatch.Start();
             _totalBirths = _organismsCount;
 
-            _shortestEverSatisfactoryOrganism = null;
             _mostAccurateEverOrganism = null;
             _mostAccurateOrganismsSinceLastColonyReset = new Organism?[BConfig.TopMostAccurateOrganismsToKeep];
-            for (var i = 0; i < _mostAccurateOrganismsSinceLastColonyReset.Length; i++) _mostAccurateOrganismsSinceLastColonyReset[i] = null;
+            for (var i = 0; i < _mostAccurateOrganismsSinceLastColonyReset.Length; i++)
+            {
+                _mostAccurateOrganismsSinceLastColonyReset[i] = null;
+            }
+            _highestOrganismsScoreSinceLastColonyReset = int.MinValue;
             _mostAccurateEverOrganismTotalTime = TimeSpan.Zero;
-            _totalBirthAtLastMostAccurateOrganismSinceLastColonyResetUpdate = 0;
+            _totalBirthAtLastHighestScoreSinceLastColonyReset = 0;
 
             while (true)
             {
@@ -259,14 +298,14 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                 if (stopAfterMin > 0 && _totalTimeWatch.Elapsed.TotalMinutes > stopAfterMin)
                 {
                     Output.WriteLine("Allotted time exceeded");
-                    VerifyAndComplete(noEscMenu);
+                    VerifyAndComplete();
                     break;
                 }
 
                 if (stopAfterBirths > 0 && _totalBirths > stopAfterBirths)
                 {
                     Output.WriteLine("Allotted number of births exceeded");
-                    VerifyAndComplete(noEscMenu);
+                    VerifyAndComplete();
                     break;
                 }
 
@@ -287,26 +326,6 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         }
     }
 
-    private void VerifyAndComplete(bool noEscMenu)
-    {
-        if (!noEscMenu)
-        {
-            DisplayModelAsLatex();
-            Thread.Sleep(3000); //sleep for three seconds to let Browser open request complete
-        }
-
-        if (VerifyModel())
-        {
-            Output.DisposeAndRename(Output.FileName.Replace(".txt", "-VERIFIED.txt"));
-            Environment.ExitCode = 0;
-        }
-        else
-        {
-            Output.DisposeAndRename(Output.FileName.Replace(".txt", "-NOT-VERIFIED.txt"));
-            Environment.ExitCode = 1;
-        }
-    }
-
     protected bool TrainingLoopBody()
     {
         #region reset stuff for new generation, set up experiments (inputs/output), convert inputs to one long array
@@ -315,8 +334,24 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
             //reset stuff for new generation
             _generationWatch.Restart();
 
-            //set up experiments (inputs and output), set correct output mean to 0
-            Parallel.For(0, MLSetup.Current.ExperimentsPerGeneration, i =>
+            //identify challenge points
+            var adaptiveLearningCount = 0;
+            if (_mostAccurateOrganismsSinceLastColonyReset[0] != null) adaptiveLearningCount = IdentifyErrorsForAdaptiveLearningAndReturnAdaptiveLearningCount();
+
+            if (adaptiveLearningCount > 0)
+            {
+                for (int i = 0; i < Math.Min(adaptiveLearningCount, MLSetup.Current.ExperimentsPerGeneration / 2); i++)
+                {
+                    var adaptiveRandomIndex = Rnd.Random.Next(adaptiveLearningCount);
+                    var adaptiveLearningInput = _adaptiveLearningInputs[_adaptiveLearningIndices[adaptiveRandomIndex]];
+                    Debug.Assert(adaptiveLearningInput.Length == _inputsArray[i].Length);
+                    Array.Copy(adaptiveLearningInput, _inputsArray[i], adaptiveLearningInput.Length);
+                    _correctOutputs[i] = _adaptiveLearningOutputs[_adaptiveLearningIndices[adaptiveRandomIndex]];
+                }
+            }
+
+            //set up experiments (inputs and output)
+            Parallel.For(Math.Min(adaptiveLearningCount, MLSetup.Current.ExperimentsPerGeneration / 2), MLSetup.Current.ExperimentsPerGeneration, i =>
             {
                 (_inputsArray[i], _correctOutputs[i]) = MLSetup.Current.GetNextInputsAndCorrectOutput(_inputsArray[i]);
             });
@@ -358,37 +393,65 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         //Console.ResetColor();
         #endregion
 
-        #region set scores on _organisms array, apply taxes, inject _mostAccurateOrganismSinceLastColonyReset with probability
-        using (new ConsoleTimer("set scores on _organisms array, apply taxes, inject _mostAccurateOrganismSinceLastColonyReset with probability", _showProfilingInfo))
+        #region set scores on _organisms array, update average scores on _mostAccurateOrganismsSinceLastColonyReset and _mostAccurateEverOrganism
+        using (new ConsoleTimer("set scores on _organisms array", _showProfilingInfo))
         {
             Parallel.For(0, _organismsCount, i =>
             {
                 Debug.Assert(Math.Abs(_scores[i]) <= BConfig.MaxScore * MLSetup.Current.ExperimentsPerGeneration);
-                
+                Debug.Assert(!IsOrganismInMostAccurateOrganismsSinceLastColonyReset(_organisms[i]!));
+
                 _organisms[i]!.Score = _scores[i];
-                _organisms[i]!.TaxedScore = _scores[i] - MLSetup.Current.CalcScriptLengthTax(_organisms[i]!.Commands.Length);
             });
         }
+
+        #if DEBUG
+        for (var i = 0; i < _organismsCount; i++)
+        {
+            Debug.Assert(_organisms[i] == null || !IsOrganismInMostAccurateOrganismsSinceLastColonyReset(_organisms[i]!));
+        }
+        #endif
+        Debug.Assert(!AnyDuplicatesInMostAccurateOrganismsSinceLastColonyReset());
+        if (IsOrganismInMostAccurateOrganismsSinceLastColonyReset(_mostAccurateEverOrganism!))
+        {
+            Parallel.For(0, _mostAccurateOrganismsSinceLastColonyReset.Length, i =>
+            {
+                var organism = _mostAccurateOrganismsSinceLastColonyReset[i];
+                Debug.Assert(organism == null || !organism.IsInDeadPool);
+                organism?.UpdateScoreByAveraging(_inputsArray, _correctOutputs, FitFunc);
+            });
+        }
+        else
+        {
+            Debug.Assert(!IsOrganismInMostAccurateOrganismsSinceLastColonyReset(_mostAccurateEverOrganism!));
+
+            Parallel.For(-1, _mostAccurateOrganismsSinceLastColonyReset.Length, i =>
+            //for (var i = -1; i < _mostAccurateOrganismsSinceLastColonyReset.Length; i++)
+            {
+                var organism = i == -1 ? _mostAccurateEverOrganism : _mostAccurateOrganismsSinceLastColonyReset[i];
+                Debug.Assert(organism == null || !organism.IsInDeadPool);
+                //if (i == -1) Debugger.Break();
+                organism?.UpdateScoreByAveraging(_inputsArray, _correctOutputs, FitFunc);
+            });
+        }
+        
+        Array.Sort(_mostAccurateOrganismsSinceLastColonyReset, new OrganismScoreReverseComparer()); 
         #endregion
 
         #region update most accurate & shortest satisfactory organisms
-        var oldShortestEverSatisfactoryOrganism = _shortestEverSatisfactoryOrganism;
+        var oldMostAccurateEverOrganism = _mostAccurateEverOrganism;
         using (new ConsoleTimer("update most accurate & shortest satisfactory organisms", _showProfilingInfo))
         {
-            var oldMostAccurateEverOrganism = _mostAccurateEverOrganism;
             for (var i = 0; i < _organismsCount; i++)
             {
                 var organism = _organisms[i]!;
+                Debug.Assert(!organism.IsInDeadPool);
 
                 //update most accurate organisms
                 UpdateMostAccurateOrganismsWith(organism);
-
-                //update the shortest satisfactory organism
-                if (_shortestEverSatisfactoryOrganism.IsSatisfactoryAccuracyAndShorterOrSameLengthButMoreAccurateThanMe(organism, MLSetup.Current.SolutionFoundASRThreshold))   
-                {
-                    _shortestEverSatisfactoryOrganism = organism;
-                }
             }
+            Debug.Assert(_generationAtLastColonyReset != 0 || ReferenceEquals(_mostAccurateEverOrganism, _mostAccurateOrganismsSinceLastColonyReset[0]));
+
             if (!ReferenceEquals(oldMostAccurateEverOrganism, _mostAccurateEverOrganism)) _mlEngineNotificationsHandler?.HandleMostAccurateEverOrganismUpdated(_mostAccurateEverOrganism!.CloneForExport(_inputsArray, _correctOutputs), (uint)_currentGeneration);
             if (_mlEngineNotificationsHandler?.Quit == true) return true;
 
@@ -403,28 +466,38 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         }
         #endregion
 
-        #region set up and sort the percentiles array
-        using (new ConsoleTimer("set up and sort the percentiles array", _showProfilingInfo))
-        {
-            Parallel.For(0, 100, i => { _taxedScorePercentiles[i] = _organisms[Rnd.Random.Next(_organismsCount)]!.TaxedScore; });
-            Array.Sort(_taxedScorePercentiles);
-        }
+        #region set up layers for the true pareto front
+        MarkTrueParetoFrontOrganismsInColony();
         #endregion
 
-        #region calculate offset percentiles based on colony size vis-a-vis target colony size
-        sbyte taxedScorePercentilesIdxOffset; //positive offset makes organisms die more
-        using (new ConsoleTimer("calculate offset percentiles based on colony size vis-a-vis target colony size", _showProfilingInfo))
+        #region population micorcosm with organisms not on the true pareto front
+        Parallel.For(0, ParetoMicrocosmSize, i =>
         {
-            var ratio = (double)MLSetup.Current.TargetColonySize(_currentGeneration - _generationAtLastColonyReset) / _organismsCount;
-            if (ratio > 1) taxedScorePercentilesIdxOffset = (sbyte)Math.Round(-Math.Min(10.0, (ratio - 1.0) * 10.0));
-            else taxedScorePercentilesIdxOffset = (sbyte)Math.Round(Math.Min(10.0, (1.0 / ratio - 1.0) * 10.0));
-        }
+            do
+            {
+                int pick = Rnd.Random.Next(_organismsCount);
+                _microcosmOrganisms[i] = _organisms[pick]!;
+            } 
+            while (_microcosmOrganisms[i].IsInParetoFrontZero);
+            
+            _perLayerSizes[i] = 0;
+        });
+        #endregion
+
+        #region set up layers in mictocosm
+        SetParetoLayersInMicrocosm();
         #endregion
 
         #region births and deaths loop, reset colony if needed, swap _organisms and _newbornOrganisms arrays
         using (new ConsoleTimer("births and deaths loop, reset colony if needed, swap _organisms and _newbornOrganisms arrays", _showProfilingInfo))
         {
-            if (MLSetup.Current.TotalBirthsToResetColonyIfNoProgress > 0 && _totalBirths - _totalBirthAtLastMostAccurateOrganismSinceLastColonyResetUpdate >= MLSetup.Current.TotalBirthsToResetColonyIfNoProgress)
+            if (_mostAccurateOrganismsSinceLastColonyReset[0]!.Score > _highestOrganismsScoreSinceLastColonyReset)
+            {
+                _highestOrganismsScoreSinceLastColonyReset = _mostAccurateOrganismsSinceLastColonyReset[0]!.Score;
+                _totalBirthAtLastHighestScoreSinceLastColonyReset = _totalBirths;
+            }
+
+            if (MLSetup.Current.TotalBirthsToResetColonyIfNoProgress > 0 && _totalBirths - _totalBirthAtLastHighestScoreSinceLastColonyReset >= MLSetup.Current.TotalBirthsToResetColonyIfNoProgress)
             {
                 Console.ForegroundColor = ConsoleColor.Blue;
                 Output.WriteLine("Resetting the colony fresh...");
@@ -441,7 +514,6 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
 
                     //death (100% chance)
                     if (!ReferenceEquals(organism, _mostAccurateEverOrganism) &&
-                        !ReferenceEquals(organism, _shortestEverSatisfactoryOrganism) &&
                         !IsOrganismInMostAccurateOrganismsSinceLastColonyReset(organism))
                     {
                         Organism.SaveOrganismToDeadPool(organism);
@@ -453,13 +525,13 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                 for (var i = 0; i < _mostAccurateOrganismsSinceLastColonyReset.Length; i++)
                 {
                     if (_mostAccurateOrganismsSinceLastColonyReset[i] != null &&
-                        !ReferenceEquals(_mostAccurateOrganismsSinceLastColonyReset[i], _mostAccurateEverOrganism) &&
-                        !ReferenceEquals(_mostAccurateOrganismsSinceLastColonyReset[i], _shortestEverSatisfactoryOrganism))
+                        !ReferenceEquals(_mostAccurateOrganismsSinceLastColonyReset[i], _mostAccurateEverOrganism))
                     {
                         Organism.SaveOrganismToDeadPool(_mostAccurateOrganismsSinceLastColonyReset[i]!);
                     }
                     _mostAccurateOrganismsSinceLastColonyReset[i] = null;
                 }
+                _highestOrganismsScoreSinceLastColonyReset = int.MinValue;
 
                 //Create new organisms in multithreaded fashion. We always begin with the initial number of organisms - TargetColonySize(0)
                 _newbornOrganismsCount = MLSetup.Current.TargetColonySize(_currentGeneration - _generationAtLastColonyReset);
@@ -472,60 +544,121 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
             else
             {
                 _newbornOrganismsCount = -1;
+
+                // Record per-organism layer + tier for offspring targets
                 Parallel.For(0, _organismsCount, i =>
                 {
                     var organism = _organisms[i]!;
+                    CalcEstimatedParetoLayerForOrganism(organism);
+                    if (!_organisms[i]!.IsInParetoFrontZero) Interlocked.Increment(ref _perLayerSizes[organism.Layer]);
+                });
 
-                    var step = 100 / _pctProbs.Length; Debug.Assert(100 % _pctProbs.Length == 0);
-                    for (var pctProbsIdx = 0; pctProbsIdx < _pctProbs.Length; pctProbsIdx++)
+                Debug.Assert(_organisms.All(x => x == null || x.IsLayerInitialized));
+
+                // Geometric decay to distribute offspring across layers
+                int targetColonySize = MLSetup.Current.TargetColonySize(_currentGeneration - _generationAtLastColonyReset);
+
+                float frontTargetPerMember;
+                if (_turboParetoSearch)
+                {
+                    frontTargetPerMember = _paretoFrontZeroCount > 0 ? 
+                        1.0f * targetColonySize / _paretoFrontZeroCount : 
+                        0.0f;
+                }
+
+                else
+                {
+                    frontTargetPerMember = _paretoFrontZeroCount > 0 ? 
+                        1.0f / PerLayerOffspringGenerationDecayFactor * targetColonySize / _paretoFrontZeroCount : 
+                        0.0f;
+                }
+
+                // Non-front: geometric decay across layers, divided by layer size
+                int maxLayer = _microcosmOrganisms[ParetoMicrocosmSize - 1].Layer;
+                float totalWeight = 0.0f;
+                for (int l = 0; l <= maxLayer + 1; l++)
+                {
+                    totalWeight += 1 / MathF.Pow(PerLayerOffspringGenerationDecayFactor, l + 1);
+                }
+
+                if (!_turboParetoSearch) frontTargetPerMember /= totalWeight;
+
+                for (int l = 0; l <= maxLayer; l++)
+                {
+                    if (_turboParetoSearch)
                     {
-                        var taxedScorePercentilesIdx = step * (pctProbsIdx + 1);
-                        var offsetTaxedScorePercentilesIdx = FixTaxedScorePercentilesIdx(taxedScorePercentilesIdx + taxedScorePercentilesIdxOffset);
-                        var taxedScorePercentile = _taxedScorePercentiles[offsetTaxedScorePercentilesIdx];
+                        _perLayerOffspringTargets[l] = 0.0f;
+                    }
+                    else
+                    {
+                        _perLayerOffspringTargets[l] = targetColonySize / MathF.Pow(PerLayerOffspringGenerationDecayFactor, l + 2) / _perLayerSizes[l] / totalWeight;
+                    }
+                }
 
-                        //if last or less than taxedScorePercentile
-                        var isStrictInequality = !Rnd.RandomBoolWithChance(1.0/pctProbsIdx);
-                        if (pctProbsIdx == _pctProbs.Length - 1 ||
-                            isStrictInequality && organism.TaxedScore < taxedScorePercentile ||
-                            !isStrictInequality && organism.TaxedScore <= taxedScorePercentile)
+                FindCrossoverPartnerArray();
+
+                // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
+                Debug.Assert(_crossoverPartners.All(x => x == null || x.IsLayerInitialized));
+
+                // Offspring generation
+                Parallel.For(0, _organismsCount, i =>
+                {
+                    var organism = _organisms[i]!;
+                    float pctProb = organism.IsInParetoFrontZero ? frontTargetPerMember : _perLayerOffspringTargets[organism.Layer];
+                    
+                    var randomizedScale = 0.75f + Rnd.Random.NextSingle() * 0.5f;
+                    pctProb *= randomizedScale;
+
+                    do
+                    {
+                        if (pctProb >= 1 || Rnd.Random.NextDouble() < pctProb)
                         {
-                            //decide how many children (if any) based on percentile probabilities
-                            var pctProb = _pctProbs[pctProbsIdx];
+                            //we want to store a local copy of idx in OUR thread, so we can work with it
+                            //while another thread may increment _newbornOrganismsCount
+                            var idx = Interlocked.Increment(ref _newbornOrganismsCount);
 
-                            do
+                            #if DEBUG
+                            if (idx >= _newbornOrganisms.Length)
                             {
-                                if (pctProb >= 1 || Rnd.Random.NextDouble() < pctProb)
+                                Notifications.SendSystemMessageSMTP(BConfig.ToEmail, $"Beagle {BConfig.Version}: idx >= _newbornOrganisms.Length on {Environment.MachineName}!", "", System.Net.Mail.MailPriority.High);
+                                Debugger.Break();
+                            }
+                            #endif
+
+                            if (Rnd.Random.NextDouble() < MLSetup.Current.CrossoverRate)
+                            {
+                                var crossoverPartnerIdx = Rnd.Random.Next(_crossoverPartnersCount);
+                                _newbornOrganisms[idx] = organism.ProduceCrossoverChild(_crossoverPartners[crossoverPartnerIdx]!);
+                                if (_newbornOrganisms[idx] == null ) // if crossover fails, do mutation instead
                                 {
-                                    var idx = Interlocked.Increment(ref _newbornOrganismsCount);
-
-                                    #if DEBUG
-                                    if (idx >= _newbornOrganisms.Length)
-                                    {
-                                        Notifications.SendSystemMessageSMTP(BConfig.ToEmail, $"Beagle {BConfig.Version}: idx >= _newbornOrganisms.Length on {Environment.MachineName}!", "", System.Net.Mail.MailPriority.High);
-                                        Debugger.Break();
-                                    }
-                                    #endif
-
                                     _newbornOrganisms[idx] = organism.ProduceMutatedChild((byte)_inputLabels.Length, _allowedOperations, _allowedAdjunctOperationsCount);
                                 }
-
-                                pctProb--;
                             }
-                            while (pctProb > 0);
-
-                            break; //if we found the right percentile, we are done!
+                            else
+                            {
+                                _newbornOrganisms[idx] = organism.ProduceMutatedChild((byte)_inputLabels.Length, _allowedOperations, _allowedAdjunctOperationsCount);
+                            }
                         }
-                    }
 
+                        pctProb--;
+                    }
+                    while (pctProb > 0);
+                });
+
+                //move current colony into dead pool and null the _organisms array
+                Parallel.For(0, _organismsCount, i =>
+                {
                     //death (100% chance)
-                    if (!ReferenceEquals(organism, _mostAccurateEverOrganism) && 
-                        !ReferenceEquals(organism, _shortestEverSatisfactoryOrganism) &&
+                    var organism = _organisms[i]!;
+                    _organisms[i] = null;
+
+                    if (!ReferenceEquals(organism, _mostAccurateEverOrganism) &&
                         !IsOrganismInMostAccurateOrganismsSinceLastColonyReset(organism))
                     {
                         Organism.SaveOrganismToDeadPool(organism);
                     }
-                    _organisms[i] = null;
                 });
+
                 _newbornOrganismsCount++;
             }
 
@@ -543,40 +676,45 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         Output.WriteLine($"{_totalTimeWatch.Elapsed:c}: Generation {_currentGeneration:N0} took {_acceleratorGenerationTime:c}/{_generationTime:c}");
         Output.WriteLine($"Colony size: {_organismsCount:N0}: (target: {MLSetup.Current.TargetColonySize(_currentGeneration - _generationAtLastColonyReset):N0}). Total births: {_totalBirths:N0}");
 
-        Output.Write("Most accurate ever genome: ASR = ");
+        ConsoleColor mostAccurateColor;
+        if (_mostAccurateEverOrganism!.Score == MLSetup.MaxGenerationScore) mostAccurateColor = ConsoleColor.Green;
+        else if (MLSetup.MaxGenerationScore - _mostAccurateEverOrganism!.Score == 1) mostAccurateColor = ConsoleColor.Yellow;
+        else mostAccurateColor = ConsoleColor.White;
+
+        Console.ForegroundColor = mostAccurateColor;
+        Output.Write("Most accurate ever genome (");
         Console.ForegroundColor = ConsoleColor.Red;
-        Output.Write($"{_mostAccurateEverOrganism!.ASR:0.00000}");
-        Console.ForegroundColor = ConsoleColor.White;
-        
-        Output.Write(" (");
-        Console.ForegroundColor = ConsoleColor.Red;
-        Output.Write($"{_mostAccurateEverOrganism.Score:N0}");
-        Console.ForegroundColor = ConsoleColor.White;
+        Output.Write($"{_mostAccurateEverOrganism!.Score:N0}");
+        Console.ForegroundColor = mostAccurateColor;
         Output.Write("/");
         Console.ForegroundColor = ConsoleColor.Red;
         Output.Write($"{BConfig.MaxScore * MLSetup.Current.ExperimentsPerGeneration:N0}");
-        Console.ForegroundColor = ConsoleColor.White;
+        Console.ForegroundColor = mostAccurateColor;
 
-        Output.Write("), length = ");
+        Output.Write(")x");
+        Console.ForegroundColor = ConsoleColor.Red;
+        Output.Write($"{_mostAccurateEverOrganism.ScoreRecalcCount}");
+        Console.ForegroundColor = mostAccurateColor;
+        Output.Write(": length = ");
         Console.ForegroundColor = ConsoleColor.Red;
         Output.Write($"{_mostAccurateEverOrganism.GetFullCommandsLength(_inputsArray, _correctOutputs)}");
-        Console.ForegroundColor = ConsoleColor.White;
+        Console.ForegroundColor = mostAccurateColor;
         
         Output.Write(" from ");
         Console.ForegroundColor = ConsoleColor.Red;
         Output.Write($"{_mostAccurateEverOrganismTotalTime:c}");
-        Console.ForegroundColor = ConsoleColor.White;
+        Console.ForegroundColor = mostAccurateColor;
         
         Output.Write(" at ");
         Console.ForegroundColor = ConsoleColor.Red;
         Output.Write($"{_totalBirthAtLastMostAccurateEverOrganism:N0}");
-        Console.ForegroundColor = ConsoleColor.White;
+        Console.ForegroundColor = mostAccurateColor;
         Output.WriteLine(" total births");
-        Console.ForegroundColor = ConsoleColor.White;
-        
-        _mostAccurateEverOrganism.PrintCommandsInLine(_inputLabels, _inputsArray, _correctOutputs);
-        //Output.WriteLine(_mostAccurateEverOrganism.CommandsToJson());
+        Console.ForegroundColor = mostAccurateColor;
 
+        if (_mostAccurateEverOrganism!.Score == MLSetup.MaxGenerationScore && !ReferenceEquals(oldMostAccurateEverOrganism, _mostAccurateEverOrganism)) _mostAccurateEverOrganism.PrintCommands(_inputLabels, _inputsArray, _correctOutputs);
+        else _mostAccurateEverOrganism.PrintCommandsInLine(_inputLabels, _inputsArray, _correctOutputs);
+        
         if (_mostAccurateOrganismsSinceLastColonyReset[0] != null && !ReferenceEquals(_mostAccurateOrganismsSinceLastColonyReset[0], _mostAccurateEverOrganism))
         {
             Output.Write("Last colony reset at ");
@@ -586,11 +724,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
             Output.WriteLine(" generation");
 
             Console.ForegroundColor = ConsoleColor.White;
-            Output.Write("Most accurate genome since last colony reset: ASR = ");
-            Console.ForegroundColor = ConsoleColor.Red;
-            Output.Write($"{_mostAccurateOrganismsSinceLastColonyReset[0]!.ASR:0.00000}");
-            Console.ForegroundColor = ConsoleColor.White;
-            Output.Write(" (");
+            Output.Write("Most accurate genome since last colony reset (");
             Console.ForegroundColor = ConsoleColor.Red;
             Output.Write($"{_mostAccurateOrganismsSinceLastColonyReset[0]!.Score:N0}");
             Console.ForegroundColor = ConsoleColor.White;
@@ -598,163 +732,41 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
             Console.ForegroundColor = ConsoleColor.Red;
             Output.Write($"{BConfig.MaxScore * MLSetup.Current.ExperimentsPerGeneration:N0}");
             Console.ForegroundColor = ConsoleColor.White;
-            Output.Write("), length = ");
+            Output.Write(")x");
+            Console.ForegroundColor = ConsoleColor.Red;
+            Output.Write($"{_mostAccurateOrganismsSinceLastColonyReset[0]!.ScoreRecalcCount}");
+            Console.ForegroundColor = ConsoleColor.White;
+            Output.Write(" length = ");
             Console.ForegroundColor = ConsoleColor.Red;
             Output.Write($"{_mostAccurateOrganismsSinceLastColonyReset[0]!.GetFullCommandsLength(_inputsArray, _correctOutputs)}");
             Console.ForegroundColor = ConsoleColor.White;
             Output.Write(" at ");
             Console.ForegroundColor = ConsoleColor.Red;
-            Output.Write($"{_totalBirthAtLastMostAccurateOrganismSinceLastColonyResetUpdate:N0}");
+            Output.WriteLine($"{_highestOrganismsScoreSinceLastColonyReset:N0}");
             Console.ForegroundColor = ConsoleColor.White;
-            Output.WriteLine(" total births");
             _mostAccurateOrganismsSinceLastColonyReset[0]!.PrintCommandsInLine(_inputLabels, _inputsArray, _correctOutputs);
         }
-        //Output.WriteLine($"Total births since last colony reset / reset after: {_totalBirthSinceLastColonyReset:N0}/{MLSetup.Current.TotalBirthsToResetColonyIfNoProgress:N0}");
-        //Output.WriteLine(_mostAccurateOrganismSinceLastColonyReset!.CommandsToJson());
+
+        Console.ForegroundColor = ConsoleColor.White;
+        Output.Write("Total births at last highest score (");
+        Console.ForegroundColor = ConsoleColor.Red;
+        Output.Write($"{_highestOrganismsScoreSinceLastColonyReset:N0}");
+        Console.ForegroundColor = ConsoleColor.White;
+        Output.Write(") since last colony reset: ");
+        Console.ForegroundColor = ConsoleColor.Red;
+        Output.Write($"{_totalBirthAtLastHighestScoreSinceLastColonyReset:N0}");
+        Console.ForegroundColor = ConsoleColor.White;
+        Output.Write(". Resets at ");
+        Console.ForegroundColor = ConsoleColor.Red;
+        Output.Write($"+{MLSetup.Current.TotalBirthsToResetColonyIfNoProgress:0,,.##'M'}");
+        Console.ForegroundColor = ConsoleColor.White;
+        Output.WriteLine(" with no progress");
+
         Console.ResetColor();
         #endregion
 
         #region send generation results to notification handler
         _mlEngineNotificationsHandler?.HandleGenerationCounter(this._currentGeneration);
-        #endregion
-
-        #region determine if we have a new shortest satisfactory organism and print message
-        if (!ReferenceEquals(oldShortestEverSatisfactoryOrganism, _shortestEverSatisfactoryOrganism))
-        {
-            Console.ForegroundColor = ConsoleColor.Green;
-            Output.WriteLine($"Satisfactory (ASR >= {MLSetup.Current.SolutionFoundASRThreshold:0.00000}) Solution found. ASR = {_shortestEverSatisfactoryOrganism!.ASR:0.00000} ({_shortestEverSatisfactoryOrganism.Score:N0}/{BConfig.MaxScore * MLSetup.Current.ExperimentsPerGeneration:N0})");
-
-            //Output.WriteLine(_shortestEverSatisfactoryOrganism.CommandsToJson());
-            _shortestEverSatisfactoryOrganism.PrintCommands(_inputLabels, _inputsArray, _correctOutputs);
-            Console.ResetColor();
-
-            #if DEBUG
-            int score = 0;
-            var fitFunc = new TFitFunc();
-            float[] outputs = new float[MLSetup.Current.ExperimentsPerGeneration];
-            Parallel.For(0, MLSetup.Current.ExperimentsPerGeneration, experiment =>
-            {
-                var codeMachineCPU = new CodeMachine();
-                outputs[experiment] = codeMachineCPU.RunCommands(_inputsArray[experiment], _shortestEverSatisfactoryOrganism.Commands);
-            });
-
-            if (fitFunc.UseCorrelationFit)
-            {
-                //calculate output mean
-                double outputsMean0 = 0;
-                double outputsMean1 = 0;
-                int count0 = 0;
-                int count1 = 0;
-                for (var experiment = 0; experiment < MLSetup.Current.ExperimentsPerGeneration; experiment++)
-                {
-                    var output = outputs[experiment];
-                    var correctOutput = _correctOutputs[experiment];
-
-                    //valid/invalid outputs
-                    var isOutputValid = output.IsValidNumber();
-                    var isCorrectOutputValid = correctOutput.IsValidNumber();
-
-                    if (isOutputValid && isCorrectOutputValid)
-                    {
-                        count0++;
-                        outputsMean0 += output;
-                        outputsMean1 += correctOutput;
-                    }
-                }
-                if (count0 != 0)
-                {
-                    outputsMean0 /= count0;
-                    outputsMean1 /= count0;
-                }
-                count0 = 0;
-
-                //calculate score
-                var sums = new double[3];
-                for (var experiment = 0; experiment < MLSetup.Current.ExperimentsPerGeneration; experiment++)
-                {
-                    var output = outputs[experiment];
-                    var correctOutput = _correctOutputs[experiment];
-
-                    //valid/invalid outputs
-                    var isOutputValid = output.IsValidNumber();
-                    var isCorrectOutputValid = correctOutput.IsValidNumber();
-
-                    if (isOutputValid && isCorrectOutputValid)
-                    {
-                        //if both output and correct output are valid
-                        var outputDeltaVsMean = output - outputsMean0;
-                        var correctOutputDeltaVsMean = correctOutput - outputsMean1;
-                        sums[0] += outputDeltaVsMean * correctOutputDeltaVsMean;
-                        sums[1] += outputDeltaVsMean * outputDeltaVsMean;
-                        sums[2] += correctOutputDeltaVsMean * correctOutputDeltaVsMean;
-                    }
-                    else
-                    {
-                        //if at least one of the outputs is invalid we end up here, XOR returns true if values are different
-                        if (isOutputValid ^ isCorrectOutputValid) count0++; //if they are different
-                        else count1++; //if they are the same
-                    }
-                }
-
-                if (sums[0].IsValidNumber() && sums[1].IsValidNumber() && sums[2].IsValidNumber())
-                {
-                    var denominator = sums[1] * sums[2];
-                    float rSquared = 0;
-                    if (denominator != 0) rSquared = (float)(sums[0] * sums[0] / denominator);
-
-                    //r can range from 0 to 1
-                    //punishment is based on the percentage of mismatches, number of experiments cancels out
-                    score = (int)(BConfig.MaxScore * (MLSetup.Current.ExperimentsPerGeneration - count0 - count1) * rSquared) - BConfig.MaxScore * (count0 - count1);
-                }
-                else
-                {
-                    score = (int)(-BConfig.MaxScore * MLSetup.Current.ExperimentsPerGeneration);
-                }
-            }
-            else
-            {
-                for (var experiment = 0; experiment < MLSetup.Current.ExperimentsPerGeneration; experiment++)
-                {
-                    var output = outputs[experiment];
-                    var correctOutput = _correctOutputs[experiment];
-
-                    //valid/invalid outputs
-                    var isOutputValid = output.IsValidNumber();
-                    var isCorrectOutputValid = correctOutput.IsValidNumber();
-
-                    if (isOutputValid && isCorrectOutputValid) Interlocked.Add(ref score, fitFunc.FitFunction(output, correctOutput));
-                    else Interlocked.Add(ref score, fitFunc.FitFunctionIfInvalid(isOutputValid, isCorrectOutputValid));
-                }
-            }
-            if (Math.Abs(_shortestEverSatisfactoryOrganism.Score - score) > 20) //math on GPU is not always the same as on CPU therefore we have a tolerance
-            {
-                Notifications.SendSystemMessageSMTP(BConfig.ToEmail, $"Beagle {BConfig.Version}: Invalid shortest satisfactory organism score on {Environment.MachineName}!", "", System.Net.Mail.MailPriority.High);
-                Debugger.Break();
-            }
-            #endif
-
-            Notifications.SendSystemMessageSMTP(BConfig.ToEmail, $"Beagle Found Satisfactory Solution on {Environment.MachineName}", $"Beagle {BConfig.Version}: {MLSetup.Current.Name} completed in {_totalTimeWatch.Elapsed:c} on {Environment.MachineName}\n\n{_shortestEverSatisfactoryOrganism.ToString(_inputLabels)}");
-            if (!MLSetup.Current.KeepOptimizingAfterSolutionFound)
-            {
-                _totalTimeWatch.Stop();
-                Console.ForegroundColor = ConsoleColor.Red;
-                Output.Write("Would you like to continue the evolution for further optimization (y/n)? ");
-                var response = Output.ReadLine();
-                Console.ResetColor();
-                if (response.Trim().ToLower() == "n") return true;
-                _totalTimeWatch.Start();
-            }
-        }
-        else
-        {
-            if (_shortestEverSatisfactoryOrganism != null)
-            {
-                Console.ForegroundColor = ConsoleColor.Green;
-                Output.WriteLine($"Shortest satisfactory (ASR >= {MLSetup.Current.SolutionFoundASRThreshold:0.00000}) solution found so far. ASR = {_shortestEverSatisfactoryOrganism.ASR:0.00000} ({_shortestEverSatisfactoryOrganism.Score:N0}/{BConfig.MaxScore * MLSetup.Current.ExperimentsPerGeneration:N0}), Length = {_shortestEverSatisfactoryOrganism.GetFullCommandsLength(_inputsArray, _correctOutputs)}");
-                _shortestEverSatisfactoryOrganism.PrintCommandsInLine(_inputLabels, _inputsArray, _correctOutputs);
-                Console.ResetColor();
-            }
-        }
         #endregion
 
         #region print new line if needed
@@ -857,6 +869,176 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
             }
         }
         #endregion
+    }
+
+    public bool DoesDominateOtherQ(int mySize, int myScore, int otherSize, int otherScore)
+    {
+        return mySize <= otherSize && myScore >= otherScore && (mySize < otherSize || myScore > otherScore);
+    }
+    public void CalcEstimatedParetoLayerForOrganism(Organism organism)
+    {
+        if (organism.IsLayerInitialized) return;
+
+        bool dominated = false;
+        int currentLayer = 0;
+
+        //TODO: Does this early termination on 0 and subzero scores help
+        //if (organism.Score <= 0)
+        //{
+        //    //if the score is negative, we assign the last layer
+        //    organism.Layer = _microcosmOrganisms[ParetoMicrocosmSize - 1].Layer;
+        //    return;
+        //}
+
+        for (int i = 0; i < ParetoMicrocosmSize; i++)
+        {
+            if (_microcosmOrganisms[i].Layer > currentLayer)
+            {
+                if (dominated == false)
+                {
+                    organism.Layer = currentLayer;
+                    return;
+                }
+                currentLayer++;
+                dominated = false;
+            }
+
+            if (DoesDominateOtherQ(_microcosmOrganisms[i].Commands.Length, _microcosmOrganisms[i].Score, organism.Commands.Length, organism.Score)) dominated = true;
+        }
+
+        organism.Layer = currentLayer - 1;
+    }
+    public void SetParetoLayersInMicrocosm()
+    {
+        //initialize buckets
+        for (var i = 0; i < BConfig.MaxScriptLength; i++)
+        {
+            if (_microcosmLengthBucketOrganisms[i] == null) _microcosmLengthBucketOrganisms[i] = [];
+            else _microcosmLengthBucketOrganisms[i]!.Clear();
+        }
+
+        //fill buckets
+        for (var i = 0; i < ParetoMicrocosmSize; i++)
+        {
+            var organism = _microcosmOrganisms[i];
+            var organismBucketIdx = organism.Commands.Length - 1; //we don't have organisms with length 0
+            _microcosmLengthBucketOrganisms[organismBucketIdx]!.Add(organism);
+        }
+
+        //sort organisms in buckets
+        for (var i = 0; i < BConfig.MaxScriptLength; i++)
+        {
+            _microcosmLengthBucketOrganisms[i]!.Sort(new OrganismScoreComparer());
+        }
+
+        //assign layers and fill _microcosmOrganisms array with organisms with assigned layers
+        int microcosmOrganismCount = 0;
+        int currentLayer = 0;
+        while (microcosmOrganismCount < ParetoMicrocosmSize)
+        {
+            var previousScore = int.MinValue;
+            for (var i = 0; i < BConfig.MaxScriptLength; i++)
+            {
+                var currentBucket = _microcosmLengthBucketOrganisms[i]!;
+                if (currentBucket.Count == 0) continue;
+                int mostAccurateInCurrentBucketIdx = currentBucket.Count - 1;
+
+                var mostAccurateInCurrentBucket = currentBucket[mostAccurateInCurrentBucketIdx];
+                Debug.Assert(mostAccurateInCurrentBucket == null || mostAccurateInCurrentBucket.Commands.Length == i + 1);
+
+                while (true)
+                {
+                    if (mostAccurateInCurrentBucket != null && mostAccurateInCurrentBucket.Score >= previousScore)
+                    {
+                        mostAccurateInCurrentBucket.Layer = currentLayer;
+                        currentBucket.RemoveAt(mostAccurateInCurrentBucketIdx);
+                        _microcosmOrganisms[microcosmOrganismCount++] = mostAccurateInCurrentBucket;
+
+                        if (currentBucket.Count > 0)
+                        {
+                            var nextMostAccurateInCurrentBucketIdx = currentBucket.Count - 1;
+                            var nextMostAccurateInCurrentBucket = currentBucket[nextMostAccurateInCurrentBucketIdx];
+                            if (nextMostAccurateInCurrentBucket.Score == mostAccurateInCurrentBucket.Score)
+                            {
+                                mostAccurateInCurrentBucketIdx = nextMostAccurateInCurrentBucketIdx;
+                                mostAccurateInCurrentBucket = nextMostAccurateInCurrentBucket;
+                                continue;
+                            }
+                        }
+
+                        previousScore = mostAccurateInCurrentBucket.Score;
+                    }
+                    break;
+                }
+            }
+            currentLayer++;
+        }
+    }
+    protected void MarkTrueParetoFrontOrganismsInColony()
+    {
+        _paretoFrontZeroCount = 0;
+        for (var i = 0; i < BConfig.MaxScriptLength; i++)
+        {
+            _mostAccurateInLengthBucketOrganisms[i] = null;
+        }
+
+        //Testing showed that running this loop through Parallel.For with a locks array is actually not faster
+        for (var i = 0; i < _organismsCount; i++)
+        {
+            var organism = _organisms[i]!;
+            var organismBucketIdx = organism.Commands.Length - 1; //we don't have organisms with length 0
+
+            if (organism.Score > 1 &&
+                (_mostAccurateInLengthBucketOrganisms[organismBucketIdx] == null ||
+                 organism.Score > _mostAccurateInLengthBucketOrganisms[organismBucketIdx]!.Score))
+            {
+                _mostAccurateInLengthBucketOrganisms[organismBucketIdx] = organism;
+            }
+        }
+
+        var previousScore = 1;
+        for (var i = 0; i < BConfig.MaxScriptLength; i++)
+        {
+            Debug.Assert(_mostAccurateInLengthBucketOrganisms[i] == null || _mostAccurateInLengthBucketOrganisms[i]!.Commands.Length == i + 1);
+            var mostAccurateInCurrentBucket = _mostAccurateInLengthBucketOrganisms[i];
+            if (mostAccurateInCurrentBucket != null && mostAccurateInCurrentBucket.Score > previousScore)
+            {
+                mostAccurateInCurrentBucket.Layer = -1;
+                _paretoFrontZeroCount++;
+                previousScore = mostAccurateInCurrentBucket.Score;
+            }
+        }
+    }
+
+    protected void FindCrossoverPartnerArray()
+    {
+        // Fill array with random
+        _crossoverPartnersCount = -1; //we set this to -1 because we use the count AFTER the increment
+        var maxPoolSize = Math.Min(CrossoverPartnerPoolSize, _organismsCount);
+
+        Parallel.For(0, maxPoolSize, _ =>
+        {
+            int randIdx = Rnd.Random.Next(_organismsCount);
+            var organism = _organisms[randIdx]!;
+            if (organism.Layer <= CrossoverLayerThreshold)
+            {
+                _crossoverPartners[Interlocked.Increment(ref _crossoverPartnersCount)] = _organisms[randIdx]!;
+            }
+        });
+        _crossoverPartnersCount++;
+
+        //set remaining entries to null. We probably don't need to do it, but it is safer this way
+        for(var i = _crossoverPartnersCount; i <maxPoolSize; i++)
+        {
+            _crossoverPartners[i] = null;
+        }
+
+#if DEBUG
+        for (var i = 0; i < _crossoverPartnersCount; i++)
+        {
+            Debug.Assert(!_crossoverPartners[i]!.IsInDeadPool);
+        }
+#endif
     }
 
     protected void SaveColony()
@@ -993,6 +1175,11 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                 _organismsCount = 0;
             }
 
+            Parallel.For(0, _organisms.Length, i =>
+            {
+                _organisms[i] = null;
+            });
+
             Span<Command> commandsBuffer = stackalloc Command[BConfig.MaxScriptLength];
             Output.Write("Loading: ");
             var step = organismsInFileCount / 80;
@@ -1081,7 +1268,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         });
 
         var fullCommands = _mostAccurateEverOrganism!.GetFullCommands(inputsArray, correctOutputs).ToArray();
-        var error = false;
+        var isThereAnError = false;
         var currentForegroundColor = Console.ForegroundColor;
 
         Output.WriteLine();
@@ -1096,16 +1283,17 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                 Output.Write($"{_inputLabels[j]}={inputsArray[i][j]}; ");
             }
             
-            var output = new CodeMachine().RunCommands(inputsArray[i], fullCommands);
+            var output = ThreadStaticCodeMachine.Instance.RunCommands(inputsArray[i], fullCommands);
             Output.Write($"OUT: {output} (model) vs. {correctOutputs[i]} (target)");
 
             if (output.IsValidNumber() && correctOutputs[i].IsValidNumber())
             {
-                if (Math.Abs(output / correctOutputs[i] - 1) > 0.001)
+                var error = GetErrorSafely(output, correctOutputs[i]);
+                if (error > 0.001)
                 {
-                    error = true;
+                    isThereAnError = true;
                     Console.ForegroundColor = ConsoleColor.Red;
-                    Output.Write(" <- ERROR: Tolerance of 1/10 of 1% exceeded!");
+                    Output.Write($" <- ERROR: Tolerance of 1/10 of 1% exceeded ({error})!");
                     Console.ForegroundColor = currentForegroundColor;
                 }
             }
@@ -1114,7 +1302,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                 if (output.IsValidNumber() ^ correctOutputs[i].IsValidNumber())
                 {
                     //if at least one of the outputs is invalid we end up here, XOR returns true if values are different
-                    error = true;
+                    isThereAnError = true;
                     Console.ForegroundColor = ConsoleColor.Red;
                     Output.Write(" <- ERROR: Valid/Invalid mismatch!");
                     Console.ForegroundColor = currentForegroundColor;
@@ -1124,7 +1312,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         }
         Output.WriteLine();
 
-        if (error)
+        if (isThereAnError)
         {
             Console.ForegroundColor = ConsoleColor.Red;
             Output.WriteLine($"{MLSetup.Current.Name}-{typeof(TFitFunc).Name} Model NOT Validated to Tolerance of 1/10 of 1% using {verificationExperimentsCount} new data points (~25% of {MLSetup.Current.ExperimentsPerGeneration} experiments)");
@@ -1139,17 +1327,82 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
 
         Console.ForegroundColor = fgColor;
 
-        return !error;
+        return !isThereAnError;
+    }
+    private void VerifyAndComplete()
+    {
+        //print in LaTeX
+        var fullCommands = _mostAccurateEverOrganism!.GetFullCommands(_inputsArray, _correctOutputs);
+        var expr = MathExpr.FromCommands(fullCommands, MLSetup.Current.GetInputLabels());
+        Console.ForegroundColor = ConsoleColor.Yellow;
+        Output.WriteLine($"\nFormula as LaTeX:\n{expr.AsLatexString()}");
+        Console.ForegroundColor = ConsoleColor.White;
+
+        if (VerifyModel())
+        {
+            Output.DisposeAndRename(Output.FileName.Replace(".txt", "-VERIFIED.txt"));
+            Environment.ExitCode = 0;
+        }
+        else
+        {
+            Output.DisposeAndRename(Output.FileName.Replace(".txt", "-NOT-VERIFIED.txt"));
+            Environment.ExitCode = 1;
+        }
+    }
+    
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    protected static float GetErrorSafely(float output, float correctOutput)
+    {
+        if (Math.Abs(correctOutput - 0) < 0.00005 && Math.Abs(output - 0) < 0.00005) return 0;
+        return Math.Abs(output/correctOutput - 1);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    protected int FixTaxedScorePercentilesIdx(int idx)
+    protected static double GetErrorSafely(double output, double correctOutput)
     {
-        var max = _taxedScorePercentiles.Length - 1;
+        if (Math.Abs(correctOutput - 0) < 0.00005 && Math.Abs(output - 0) < 0.00005) return 0;
+        return Math.Abs(output / correctOutput - 1);
+    }
 
-        if (idx < 0) return 0;
-        if (idx > max) return max;
-        return idx;
+    protected int IdentifyErrorsForAdaptiveLearningAndReturnAdaptiveLearningCount()
+    {
+        if (_mostAccurateOrganismsSinceLastColonyReset[0]!.Score <= MLSetup.MaxGenerationScore * 0.95f) return 0;
+         
+        //set up experiments (inputs and outputs)
+        Parallel.For(0, AdaptiveLearningSampleSize, i =>
+        {
+            (_adaptiveLearningInputs[i], _adaptiveLearningOutputs[i]) = MLSetup.Current.GetNextInputsAndCorrectOutput(_adaptiveLearningInputs[i]);
+        });
+
+        float maxErr = float.MinValue;
+        float avgErr = 0;
+        var fullCommands = _mostAccurateOrganismsSinceLastColonyReset[0]!.GetFullCommands(_adaptiveLearningInputs, _adaptiveLearningOutputs).ToArray();
+        for (var i = 0; i < AdaptiveLearningSampleSize; i++)
+        {
+            var output = ThreadStaticCodeMachine.Instance.RunCommands(_adaptiveLearningInputs[i], fullCommands);
+            if (output.IsValidNumber() && _adaptiveLearningOutputs[i].IsValidNumber())
+            {
+                _adaptiveLearningErrors[i] = GetErrorSafely(output, _adaptiveLearningOutputs[i]);
+                if (_adaptiveLearningErrors[i] > maxErr) maxErr = _adaptiveLearningErrors[i];
+                avgErr = (avgErr * i + _adaptiveLearningErrors[i]) / (i + 1);
+            }
+            else
+            {
+                //if at least one of the outputs is invalid we end up here, XOR returns true if values are different
+                if (output.IsValidNumber() ^ _adaptiveLearningOutputs[i].IsValidNumber()) _adaptiveLearningErrors[i] = float.NaN;
+            }
+        }
+
+        var adaptiveLearningCount = -1;
+        Parallel.For(0, AdaptiveLearningSampleSize, i =>
+        {
+            if (float.IsNaN(_adaptiveLearningErrors[i]) || Math.Abs(_adaptiveLearningErrors[i] - maxErr) < Math.Abs(_adaptiveLearningErrors[i] - avgErr))
+            {
+                _adaptiveLearningIndices[Interlocked.Increment(ref adaptiveLearningCount)] = i;
+            }
+        }); 
+
+        return adaptiveLearningCount + 1;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1170,31 +1423,47 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         }
         return false;
     }
+    protected bool AnyDuplicatesInMostAccurateOrganismsSinceLastColonyReset()
+    {
+        for (int i = 0; i < _mostAccurateOrganismsSinceLastColonyReset.Length; i++)
+        {
+            if (_mostAccurateOrganismsSinceLastColonyReset[i] == null) continue;
+
+            for (int j = i + 1; j < _mostAccurateOrganismsSinceLastColonyReset.Length; j++)
+            {
+                if (ReferenceEquals(_mostAccurateOrganismsSinceLastColonyReset[i], _mostAccurateOrganismsSinceLastColonyReset[j])) return true;
+            }
+        }
+        return false;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     protected void UpdateMostAccurateOrganismsWith(Organism organism)
     {
-        for (var i = _mostAccurateOrganismsSinceLastColonyReset.Length - 1; i >= 0; i--)
+        try
         {
-            if (_mostAccurateOrganismsSinceLastColonyReset[i] == null) continue;
-
-            if (!_mostAccurateOrganismsSinceLastColonyReset[i].IsMoreAccurateOrSameAccuracyButShorterThanMe(organism))
+            for (var i = _mostAccurateOrganismsSinceLastColonyReset.Length - 1; i >= 0; i--)
             {
-                if (i != _mostAccurateOrganismsSinceLastColonyReset.Length - 1) InsertIntoMostAccurateOrganismsSinceLastColonyResetAt(i + 1, organism);
-                return;
+                if (_mostAccurateOrganismsSinceLastColonyReset[i] == null) continue;
+
+                if (!_mostAccurateOrganismsSinceLastColonyReset[i].IsBetterThanMeByAccuracyRecalculatedMoreThanOnceAndLength(organism))
+                {
+                    if (i != _mostAccurateOrganismsSinceLastColonyReset.Length - 1) InsertIntoMostAccurateOrganismsSinceLastColonyResetAt(i + 1, organism);
+                    return;
+                }
             }
+
+            //we only get here if organism is better than anything we have seen since last colony reset
+            InsertIntoMostAccurateOrganismsSinceLastColonyResetAt(0, organism);
         }
-
-        //we only get here if organism is better than anything we have seen since last colony reset
-        InsertIntoMostAccurateOrganismsSinceLastColonyResetAt(0, organism);
-        _totalBirthAtLastMostAccurateOrganismSinceLastColonyResetUpdate = _totalBirths;
-
-        //we only need to check for most accurate organism if most accurate organism since last colony reset was updated
-        if (_mostAccurateEverOrganism.IsMoreAccurateOrSameAccuracyButShorterThanMe(_mostAccurateOrganismsSinceLastColonyReset[0]!))
+        finally
         {
-            _mostAccurateEverOrganism = _mostAccurateOrganismsSinceLastColonyReset[0]!;
-            _mostAccurateEverOrganismTotalTime = _totalTimeWatch.Elapsed;
-            _totalBirthAtLastMostAccurateEverOrganism = _totalBirths;
+            if (_mostAccurateEverOrganism.IsBetterThanMeByAccuracyRecalculatedMoreThanOnceAndLength(_mostAccurateOrganismsSinceLastColonyReset[0]!))
+            {
+                _mostAccurateEverOrganism = _mostAccurateOrganismsSinceLastColonyReset[0]!;
+                _mostAccurateEverOrganismTotalTime = _totalTimeWatch.Elapsed;
+                _totalBirthAtLastMostAccurateEverOrganism = _totalBirths;
+            }
         }
     }
 
@@ -1212,7 +1481,6 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
 
     #region Readonly Fields Set in Constructor
     //percentile probabilities
-    private readonly double[] _pctProbs = [0.01, 0.03, 0.06, 0.15, 0.25, 0.5, 1, 1.5, 2.5, 4]; //min 80%, max 160%
 
     protected bool _showProfilingInfo;
     
@@ -1221,7 +1489,17 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
     protected readonly float[] _correctOutputs;
     protected readonly float[] _allInputs;
 
-    protected readonly int[] _taxedScorePercentiles;
+    //NSGA selection parameters
+    protected Organism[] _microcosmOrganisms;
+    //protected readonly int[] _microcosmOrganismScores;
+    //protected readonly int[] _microcosmOrganismLengths;
+    //protected readonly int[] _microcosmOrganismLayerNumbers;
+
+    protected readonly int[] _perLayerSizes;
+    protected readonly float[] _perLayerOffspringTargets;
+    
+    protected readonly Organism?[] _crossoverPartners;
+    protected int _crossoverPartnersCount;
 
     protected readonly Context _context;
     protected readonly AcceleratorInfo<TFitFunc>[] _accelerators;
@@ -1258,25 +1536,69 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
 
     #region Colony Reset Management
     protected int _generationAtLastColonyReset;
-    protected long _totalBirthAtLastMostAccurateOrganismSinceLastColonyResetUpdate;
+    protected long _totalBirthAtLastHighestScoreSinceLastColonyReset;
     protected Organism?[] _mostAccurateOrganismsSinceLastColonyReset = null!;
+    protected int _highestOrganismsScoreSinceLastColonyReset = int.MinValue;
     #endregion
 
-    #region Fields to Keep Track of most accurate and shortest satisfactory organisms
+    #region Fields to Keep Track of most accurate organisms
     protected Organism? _mostAccurateEverOrganism;
     protected TimeSpan _mostAccurateEverOrganismTotalTime;
     protected long _totalBirthAtLastMostAccurateEverOrganism;
-
-    protected Organism? _shortestEverSatisfactoryOrganism;
     #endregion
 
-    //#region External Thread-Safe Interface
+    #region Pareto Selection
+    private int _paretoFrontZeroCount;
+
+    #pragma warning disable IDE0044
+    public bool _turboParetoSearch = false;             //toggle for extreme greedy Pareto front search
+    #pragma warning restore IDE0044
+
+    public const int ParetoMicrocosmSize = 100;                //toggle for different sample sizes
+    public const int CrossoverLayerThreshold = 3;       //change the number of layers used for monte-carlo elite pareto pool 
+    public const int CrossoverPartnerPoolSize = 10_000; //size of monte-carlo elite pareto pool
+
+    public const float PerLayerOffspringGenerationDecayFactor = 1.5f;
+    #endregion
+
+    #region Adaptive Learning
+    public const int AdaptiveLearningSampleSize = 512 * 16;
+    
+    public readonly float[] _adaptiveLearningErrors = new float[AdaptiveLearningSampleSize];
+    protected readonly float[][] _adaptiveLearningInputs = new float[AdaptiveLearningSampleSize][];
+    protected readonly int[] _adaptiveLearningIndices = new int[AdaptiveLearningSampleSize];
+    protected readonly float[] _adaptiveLearningOutputs = new float[AdaptiveLearningSampleSize];
+    #endregion  
+
+    #region SetParetoLayersInMicrocosm() and SelectNextParetoFrontInMicrocosm() -related arrays
+    //SetParetoLayersInMicrocosm
+    //protected readonly int[] _organismsIdentifiedToParetoFrontsIndices = new int[ParetoMicrocosmSize];
+    //protected readonly bool[] _selectedQ = new bool[ParetoMicrocosmSize];
+
+    //protected Organism[] _tmpMicrocosmOrganisms = new Organism[ParetoMicrocosmSize];
+    //protected readonly int[] _tmpSizeLayers = new int[ParetoMicrocosmSize];
+    //protected readonly int[] _tmpScoreLayers = new int[ParetoMicrocosmSize];
+    //protected readonly int[] _tmpLayerNumbers = new int[ParetoMicrocosmSize];
+
+    //SelectNextParetoFrontInMicrocosm
+    //protected readonly bool[] _isOnCurrentlyBeingSelectedFrontQ = new bool[ParetoMicrocosmSize];
+    #endregion
+
+    #region SetParetoLayersInMicrocosm()-related arrays
+    protected readonly List<Organism>?[] _microcosmLengthBucketOrganisms = new List<Organism>[BConfig.MaxScriptLength];
+    #endregion
+
+    #region MarkTrueParetoFrontOrganismsInColony()-related arrays
+    protected readonly Organism?[] _mostAccurateInLengthBucketOrganisms = new Organism[BConfig.MaxScriptLength];
+    #endregion
+
+    #region External Thread-Safe Interface
     //public Organism? GetMostAccurateEverOrganismForExport()
     //{
     //    return _mostAccurateEverOrganismForExport;
     //}
     //protected Organism? _mostAccurateEverOrganismForExport;
-    //#endregion
+    #endregion
 
     #region GC-related settings
     protected readonly GCLatencyMode _gcLatencyMode;

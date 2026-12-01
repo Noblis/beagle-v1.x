@@ -10,19 +10,14 @@ public abstract class MLSetup
     {
         Current = this;
 
-        // ReSharper disable VirtualMemberCallInConstructor
+        // ReSharper disable once VirtualMemberCallInConstructor
         MaxGenerationScore = (int)(BConfig.MaxScore * ExperimentsPerGeneration);
-        SolutionFoundGenerationScore = (int)(MaxGenerationScore * SolutionFoundASRThreshold);
-        // ReSharper restore VirtualMemberCallInConstructor
     }
     #endregion
 
     #region Abstract & Virtual Methods and Properties
     public abstract string[] GetInputLabels();
     public abstract (float[], float) GetNextInputsAndCorrectOutput(float[] inputsToFill);
-
-    public virtual int CalcScriptLengthTax(int scriptLength) => scriptLength * ScriptLengthTaxRate;
-    public virtual double SolutionFoundASRThreshold => 1.0;
     #endregion
 
     #region Virtual Methods and Properties
@@ -44,11 +39,8 @@ public abstract class MLSetup
 
     public virtual int TargetColonySize(int generation)
     {
-        var remainder = generation % 1500;
-        if (remainder < 5) return 10_000_000;
-        if (remainder < 10) return 5_000_000;
-        if (remainder < 15) return 3_000_000;
-        return 1_000_000;
+        if (generation < 20) return 5_000_000;
+        return 300_000; //250_000;
     }
     public int OrganismsArraySize
     {
@@ -69,29 +61,14 @@ public abstract class MLSetup
     protected int? _organismArraySize;
 
     public virtual uint ExperimentsPerGeneration => 512;
-    public virtual long TotalBirthsToResetColonyIfNoProgress => 25_000_000_000;
-
-    protected int ScriptLengthTaxRate
-    {
-        get
-        {
-            _scriptLengthTaxRate ??= ScriptLengthTaxRateInternal;
-            return _scriptLengthTaxRate.Value;
-        }
-    }
-    private int? _scriptLengthTaxRate;
-    protected virtual int ScriptLengthTaxRateInternal => BConfig.MaxScore * (int)ExperimentsPerGeneration / 85;
-
-    public virtual bool KeepOptimizingAfterSolutionFound => false;
+    public virtual long TotalBirthsToResetColonyIfNoProgress => 10_000_000_000;
 
     public virtual bool RemoveRedundantCommandsAfterMutation => true;
-
-    public virtual double CrossoverRate => 0.3;
+    public virtual double CrossoverRate => 0.3;    
     #endregion
 
     #region Settings Proprties
     public static MLSetup Current { get; private set; } = null!;
-    public static int SolutionFoundGenerationScore { get; private set; }
     public static int MaxGenerationScore { get; private set; }
     public static bool IsCorrelationFunctionRun { get; set; }
     #endregion

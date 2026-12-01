@@ -13,19 +13,27 @@ public abstract class FeynmanMLSetup : MLSetup
     //    return 1_000_000;
     //}
 
-    //use for correlation fit func
+    //public sealed override int TargetColonySize(int generation)
+    //{
+    //    var remainder = generation % 525;
+    //    if (remainder < 25) return 5_000_000;
+    //    return 250_000;
+    //}
     public sealed override int TargetColonySize(int generation)
     {
-        var remainder = generation % 1500;
-        if (remainder < 5) return 5_000_000;
-        if (remainder < 10) return 3_000_000;
-        if (remainder < 15) return 1_000_000;
-        return 500_000;
+        if (generation < 5000)
+        {
+            if (generation % 2000 < 20) return 5_000_000;
+        }
+        else
+        {
+            if (generation % 1000 < 50) return 25_000_000;
+        }
+
+        return 300_000;
     }
 
-    public sealed override long TotalBirthsToResetColonyIfNoProgress => 1_500_000_000;
-    public sealed override double SolutionFoundASRThreshold => 1.0;
-    public sealed override bool KeepOptimizingAfterSolutionFound => true;
+    public sealed override long TotalBirthsToResetColonyIfNoProgress => 1_000_000_000;
     public sealed override OpEnum[] GetAllowedOperations() => base.GetAllowedOperations().Where(x => x != OpEnum.Cbrt && x != OpEnum.Cube && x != OpEnum.Pow).ToArray();
     #endregion
 }

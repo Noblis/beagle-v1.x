@@ -61,6 +61,8 @@ namespace BeagleLib.Agent
                 me[i - 1] = me[i];
             }
             length--;
+            Debug.Assert(length >= 0);
+            me[length] = Command.EndOfScript;
         }
         #endregion
 
@@ -73,8 +75,7 @@ namespace BeagleLib.Agent
                 var command2 = me[addr + 1];
 
                 //Add or subtract 0 => remove both
-                if (command1 is { Operation: OpEnum.Const, ConstValue: 0 } &&
-                    (command2.Operation == OpEnum.Add || command2.Operation == OpEnum.Sub))
+                if (command1 is { Operation: OpEnum.Const, ConstValue: 0 } && (command2.Operation == OpEnum.Add || command2.Operation == OpEnum.Sub))
                 {
                     me.RemoveAt(ref length, addr);
                     me.RemoveAt(ref length, addr);
@@ -403,6 +404,8 @@ namespace BeagleLib.Agent
         }
         public static int GetStackAt(this Span<Command> me, int addr)
         {
+            Debug.Assert(addr < me.Length);
+
             var totalStackEffect = 0;
             // ReSharper disable once ForCanBeConvertedToForeach
             // ReSharper disable once LoopCanBeConvertedToQuery
@@ -470,7 +473,6 @@ namespace BeagleLib.Agent
             return 1;
         }
         #endregion
-
 
         #region ToString Methods
         public static string ToString(this Span<Command> me, ref int length)

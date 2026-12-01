@@ -51,11 +51,28 @@ public static class CommandSpanMutationExt
         me.VerifyScriptValid(length, true);
         #endif
 
-        var stackAtAddr = me.GetStackAt(addr);
+        if (addr == BConfig.MaxScriptLength) return 0;
 
-        var mutationType = (MutationTypeEnum)Rnd.Random.Next(3) ;
-        if (addr == length) mutationType = MutationTypeEnum.Insert;
-        else if (addr == 0) mutationType = MutationTypeEnum.Replace;
+        MutationTypeEnum mutationType; 
+        if (addr == 0)
+        {
+            mutationType = MutationTypeEnum.Replace;
+        }
+        else if (length > BConfig.MaxScriptLength - 10)
+        {
+            mutationType = MutationTypeEnum.Delete;
+            if (addr == length) return 0;
+        }
+        else if (addr == length)
+        {
+            mutationType = MutationTypeEnum.Insert;
+        }
+        else
+        {
+            mutationType = (MutationTypeEnum)Rnd.Random.Next(3);
+        }
+
+        var stackAtAddr = me.GetStackAt(addr);
 
         int stackEffect;
         int compensatingAddr;
@@ -126,30 +143,38 @@ public static class CommandSpanMutationExt
             {
                 var rnd = Rnd.Random.Next(100);
 
-                if (rnd > 60) //40%
+                if (rnd > 90) //10%
                 {
                     //increment/decrement
                     me[addr] = new Command(OpEnum.Const, commandAtAddr.ConstValue + Rnd.RandomSign);
                 }
-                else if (rnd > 40) //20%
+                else if (rnd > 80) //10%
                 {
                     //change sign
                     me[addr] = new Command(OpEnum.Const, commandAtAddr.ConstValue * -1);
                 }
-                else if (rnd > 20) //20%
+                else if (rnd > 70) //10%
                 {
                     //double or half
                     me[addr] = new Command(OpEnum.Const, Rnd.RandomDoubleOrHalf(commandAtAddr.ConstValue));
                 }
-                else if (rnd > 10) //10%
+                else if (rnd > 60) //10%
                 {
                     //x10 or /10 
                     me[addr] = new Command(OpEnum.Const, Rnd.RandomMul10OrDiv10(commandAtAddr.ConstValue));
                 }
-                else //10%
+                else if (rnd > 50) //10%
                 {
                     // +/- NextDouble(0.1)
                     me[addr] = new Command(OpEnum.Const, commandAtAddr.ConstValue + (float)(Rnd.Random.NextDouble() * 0.2 - 0.1));
+                }
+                else if (rnd > 25) //25%
+                {
+                    me[addr] = new Command(OpEnum.Const, commandAtAddr.ConstValue * (Rnd.Random.NextSingle() * 0.5f + 1f));
+                }
+                else //25%
+                {
+                    me[addr] = new Command(OpEnum.Const, commandAtAddr.ConstValue / (Rnd.Random.NextSingle() * 0.5f + 1f));
                 }
 
                 #if DEBUG

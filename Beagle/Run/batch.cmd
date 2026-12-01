@@ -1,8 +1,13 @@
-set r=10
+set r=1000
 set s=10
+
 dotnet build -c release
 cd bin\Release\net10.0
-for /l %%i in (1, 1, %r%) do Run.exe StopAfterMin=%s% NoEscMenu
+
+rem dotnet build
+rem cd bin\Debug\net10.0
+
+for /l %%i in (1, 1, %r%) do Run.exe RunFeynman=5 StopAfterMin=%s% NoEscMenu
 
 pause 
 rem for /l %%i in (1, 1, %r%) do Run.exe RunFeynman=5 StopAfterMin=%s% NoEscMenu
