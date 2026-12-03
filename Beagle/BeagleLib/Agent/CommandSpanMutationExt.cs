@@ -28,7 +28,7 @@ public static class CommandSpanMutationExt
         else if (randomPct < 99) mutationsCount = 11; // 1%
         else mutationsCount = 12; // 1%
         //mutationsCount = Rnd.Random.Next(2)+1;
-        mutationsCount = 1;
+        //mutationsCount = 1;
 
         for (var i = 0; i < mutationsCount; i++)
         {
