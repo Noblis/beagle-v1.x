@@ -268,6 +268,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                                 Output.WriteLine("Load & [R]eplace colony");
                                 Output.WriteLine("Load & [C]ombine colonies");
                                 Output.WriteLine("[I]nject organism[s] as string");
+                                Output.WriteLine("[O]utput organism length/score CSV");
                                 Output.WriteLine("[D]isplay best organism as LaTeX formula");
                                 Output.WriteLine("[V]erify best organism as ~25% run");
                                 Output.Write("Please choose: ");
@@ -283,6 +284,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                                 else if (input == "r") LoadColony();
                                 else if (input == "c") LoadColony(combine: true);
                                 else if (input == "i") InjectOrganisms();
+                                else if (input == "o") OutputOrganismLengthAndScoreCsv();
                                 else if (input == "d") DisplayModelAsLatex();
                                 else if (input == "v") VerifyModel();
                                 else Output.WriteLine("Invalid input. Please choose again.\n");
@@ -900,12 +902,12 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         int currentLayer = 0;
 
         //TODO: Does this early termination on 0 and subzero scores help
-        //if (organism.Score <= 0)
-        //{
-        //    //if the score is negative, we assign the last layer
-        //    organism.Layer = _microcosmOrganisms[ParetoMicrocosmSize - 1].Layer;
-        //    return;
-        //}
+        if (organism.Score <= 0)
+        {
+            //if the score is negative, we assign the last layer
+            organism.Layer = _microcosmOrganisms[ParetoMicrocosmSize - 1].Layer;
+            return;
+        }
 
         for (int i = 0; i < ParetoMicrocosmSize; i++)
         {
@@ -920,7 +922,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                 dominated = false;
             }
 
-            if (DoesDominateOtherQ(_microcosmOrganisms[i].Commands.Length, _microcosmOrganisms[i].Score, organism.Commands.Length, organism.Score)) dominated = true;
+            if (DoesDominateOtherQ(/*_microcosmOrganisms[i].Commands.Length*/Math.Max((int)Math.Floor((_microcosmOrganisms[i].Commands.Length - 1) / ComplexityQuantizationFactor),ComplexityMinValue), _microcosmOrganisms[i].Score, /*organism.Commands.Length*/Math.Max((int)Math.Floor((organism.Commands.Length - 1) / ComplexityQuantizationFactor),ComplexityMinValue), organism.Score)) dominated = true;
         }
 
         organism.Layer = currentLayer - 1;
@@ -938,7 +940,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         for (var i = 0; i < ParetoMicrocosmSize; i++)
         {
             var organism = _microcosmOrganisms[i];
-            var organismBucketIdx = organism.Commands.Length - 1; //we don't have organisms with length 0
+            var organismBucketIdx = Math.Max((int)Math.Floor((organism.Commands.Length - 1) / ComplexityQuantizationFactor),ComplexityMinValue);//organism.Commands.Length - 1; //we don't have organisms with length 0
             _microcosmLengthBucketOrganisms[organismBucketIdx]!.Add(organism);
         }
 
@@ -1003,7 +1005,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         for (var i = 0; i < _organismsCount; i++)
         {
             var organism = _organisms[i]!;
-            var organismBucketIdx = organism.Commands.Length - 1; //we don't have organisms with length 0
+            var organismBucketIdx = Math.Max((int)Math.Floor((organism.Commands.Length - 1)/ ComplexityQuantizationFactor),ComplexityMinValue); //we don't have organisms with length 0
 
             if (organism.Score > 1 &&
                 (_mostAccurateInLengthBucketOrganisms[organismBucketIdx] == null ||
@@ -1091,6 +1093,37 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         Output.WriteLine($"Colony saved to {fileName}!");
         Output.WriteLine();
     }
+
+    protected void OutputOrganismLengthAndScoreCsv()
+    {
+        var now = DateTime.Now;
+        var fileName = $"{Output.FileName.Replace(".txt", "")}-organism-length-score-{now.Month:D2}-{now.Day:D2}-{now.Hour:D2}-{now.Minute:D2}-{now.Second:D2}.csv";
+
+        Output.WriteLine("Re-evaluating organisms before CSV export...");
+        Parallel.For(0, _organismsCount, i =>
+        {
+            var organism = _organisms[i];
+            if (organism == null) return;
+            organism.Score = 0;
+            organism.ScoreRecalcCount = 0;
+            organism.UpdateScoreByAveraging(_inputsArray, _correctOutputs, FitFunc);
+        });
+
+        using var streamWriter = new StreamWriter(fileName);
+        streamWriter.WriteLine("Length,Score");
+
+        for (var i = 0; i < _organismsCount; i++)
+        {
+            var organism = _organisms[i];
+            if (organism == null) continue;
+            //organism!.PrintCommandsInLine(_inputLabels!, _inputsArray!, _correctOutputs!);
+            streamWriter.WriteLine($"{organism.Commands.Length},{organism.Score}");
+        }
+
+        Output.WriteLine($"Organism length/score CSV saved to {fileName}!");
+        Output.WriteLine();
+    }
+
     protected void LoadColony(bool combine = false)
     {
         #region Get file name from the user
@@ -1567,7 +1600,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
     #region Pareto Selection
     private int _paretoFrontZeroCount;
 
-    #pragma warning disable IDE0044
+#pragma warning disable IDE0044
     public bool _turboParetoSearch = false;             //toggle for extreme greedy Pareto front search
     #pragma warning restore IDE0044
 
@@ -1576,6 +1609,8 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
     public const int CrossoverPartnerPoolSize = 10_000; //size of monte-carlo elite pareto pool
 
     public const float PerLayerOffspringGenerationDecayFactor = 1.5f;
+    public const float ComplexityQuantizationFactor = 1.0f;
+    public const int ComplexityMinValue = 5;
     #endregion
 
     #region Adaptive Learning
