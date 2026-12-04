@@ -459,13 +459,13 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
             if (_mlEngineNotificationsHandler?.Quit == true) return true;
 
             //we add the most accurate ones again with probability of 5%. It means approximately every 20 generations
-            if (Rnd.RandomBoolWithChance(0.05))
-            {
-                for (var i = 0; i < _mostAccurateOrganismsSinceLastColonyReset.Length; i++)
-                {
-                    if (_mostAccurateOrganismsSinceLastColonyReset[i] != null) _organisms[_organismsCount++] = _mostAccurateOrganismsSinceLastColonyReset[i];
-                }
-            }
+        //if (Rnd.RandomBoolWithChance(0.05))
+        //{
+        //    for (var i = 0; i < _mostAccurateOrganismsSinceLastColonyReset.Length; i++)
+        //    {
+        //        if (_mostAccurateOrganismsSinceLastColonyReset[i] != null) _organisms[_organismsCount++] = _mostAccurateOrganismsSinceLastColonyReset[i];
+        //    }
+        //}
         }
         #endregion
 
@@ -571,9 +571,9 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
 
                 else
                 {
-                    frontTargetPerMember = _paretoFrontZeroCount > 0 ? 
-                        1.0f / PerLayerOffspringGenerationDecayFactor * targetColonySize / _paretoFrontZeroCount : 
-                        0.0f;
+                    frontTargetPerMember = 100;//_paretoFrontZeroCount > 0 ? 
+                        //1.0f / PerLayerOffspringGenerationDecayFactor * targetColonySize / _paretoFrontZeroCount : 
+                        //0.0f;
                 }
 
                 // Non-front: geometric decay across layers, divided by layer size
@@ -594,7 +594,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                     }
                     else
                     {
-                        _perLayerOffspringTargets[l] = targetColonySize / MathF.Pow(PerLayerOffspringGenerationDecayFactor, l + 2) / _perLayerSizes[l] / totalWeight;
+                        _perLayerOffspringTargets[l] = targetColonySize / MathF.Pow(PerLayerOffspringGenerationDecayFactor, l + 1/*2*/) / _perLayerSizes[l] / totalWeight;
                     }
                 }
 
@@ -633,7 +633,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                                 var crossoverPartnerIdx = Rnd.Random.Next(_crossoverPartnersCount);
                                 Organism child;
                                 //_newbornOrganisms[idx] = organism.ProduceCrossoverChild(_crossoverPartners[crossoverPartnerIdx]!);
-                                if (Rnd.Random.Next(100) < 10)
+                                if (Rnd.Random.Next(100) < 20)
                                 {
                                     child = organism.ProduceCrossoverChild(organism);
                                 }
@@ -642,7 +642,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                                     child =
                                         _crossoverPartners[crossoverPartnerIdx]!.ProduceCrossoverChild(organism);
 
-                                if (Rnd.Random.Next(4) < 1 && child != null)
+                                if (Rnd.Random.Next(8) < 1 && child != null)
                                 {
                                     _newbornOrganisms[idx] = child!.ProduceMutatedChild((byte)_inputLabels.Length,
                                         _allowedOperations, _allowedAdjunctOperationsCount);
@@ -664,14 +664,15 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                     }
                     while (pctProb > 0);
                 });
-                //for (int elites = 0; elites < _organismsCount; elites++)
-                //{
-                //    if (_organisms[elites]!.IsInParetoFrontZero)
-                //    {
-                //        var idx = Interlocked.Increment(ref _newbornOrganismsCount);
-                //        _newbornOrganisms[idx] = Organism.CreateByCopyingCommandsFromPartOfSpan(_organisms[elites]!.Commands, _organisms[elites]!.Commands.Length);
-                //    }
-                //}
+                //MarkTrueParetoFrontOrganismsInColony();
+                for (int elites = 0; elites < _organismsCount; elites++)
+                {
+                    if (_organisms[elites]!.IsInParetoFrontZero)
+                    {
+                        var idx = Interlocked.Increment(ref _newbornOrganismsCount);
+                        _newbornOrganisms[idx] = Organism.CreateByCopyingCommandsFromPartOfSpan(_organisms[elites]!.Commands, _organisms[elites]!.Commands.Length);
+                    }
+                }
                 //move current colony into dead pool and null the _organisms array
                 //int frontCount = 0;
                 //for (int fc=0; fc<_organismsCount; fc++)
@@ -1620,10 +1621,10 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
     #pragma warning restore IDE0044
 
     public const int ParetoMicrocosmSize = 100;//100;                //toggle for different sample sizes
-    public const int CrossoverLayerThreshold = 1;//3;       //change the number of layers used for monte-carlo elite pareto pool 
-    public const int CrossoverPartnerPoolSize = 50_000;//10_000; //size of monte-carlo elite pareto pool
+    public const int CrossoverLayerThreshold = 3;       //change the number of layers used for monte-carlo elite pareto pool 
+    public const int CrossoverPartnerPoolSize = 10_000; //size of monte-carlo elite pareto pool
 
-    public const float PerLayerOffspringGenerationDecayFactor = 2.0f;//1.5f;
+    public const float PerLayerOffspringGenerationDecayFactor = 1.5f;
     public const float ComplexityQuantizationFactor = 1.0f;
     public const int ComplexityMinValue = 5;
     #endregion

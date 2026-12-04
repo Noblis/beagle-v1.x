@@ -14,8 +14,8 @@ public static class CommandSpanMutationExt
         var randomPct = Rnd.Random.Next(100);
 
         int mutationsCount;
-        if (randomPct < 1) return;
-        else if (randomPct < 33) mutationsCount = 1; // 33%
+        //if (randomPct < 1) return;
+        if (randomPct < 33) mutationsCount = 1; // 33%
         else if (randomPct < 55) mutationsCount = 2; // 22%
         else if (randomPct < 70) mutationsCount = 3; // 15%
         else if (randomPct < 80) mutationsCount = 4; // 10%
@@ -64,10 +64,10 @@ public static class CommandSpanMutationExt
 
         var stackAtAddr = me.GetStackAt(addr);
 
-        //var mutationType = (MutationTypeEnum)Rnd.Random.Next(3);
-        var mutationType = MutationTypeEnum.Replace;
-        if (Rnd.Random.Next(100) < 50) mutationType = MutationTypeEnum.Insert;
-        else if (Rnd.Random.Next(100) < 5) mutationType = MutationTypeEnum.Delete;
+        var mutationType = (MutationTypeEnum)Rnd.Random.Next(3);
+        //var mutationType = MutationTypeEnum.Replace;
+        //if (Rnd.Random.Next(100) < 50) mutationType = MutationTypeEnum.Insert;
+        //else if (Rnd.Random.Next(100) < 5) mutationType = MutationTypeEnum.Delete;
         if (addr == 0)
         {
             mutationType = MutationTypeEnum.Replace;
