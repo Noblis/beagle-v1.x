@@ -403,6 +403,14 @@ namespace BeagleLib.Agent
             }
             throw new Exception("TLSCommandArrayFindCopyAddr: can't find Copy");
         }
+        public static int GetPasteAddr(this Span<Command> me, int idx, int copyAddr)
+        {
+            for (var addr = copyAddr; addr < me.Length; addr++)
+            {
+                if (me[addr].Operation == OpEnum.Paste && me[addr].Idx == idx) return addr;
+            }
+            throw new Exception("TLSCommandArrayFindCopyAddr: can't find Paste");
+        }
         public static int GetStackAt(this Span<Command> me, int addr)
         {
             Debug.Assert(addr < me.Length);

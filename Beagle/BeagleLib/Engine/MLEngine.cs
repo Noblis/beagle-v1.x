@@ -459,13 +459,13 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
             if (_mlEngineNotificationsHandler?.Quit == true) return true;
 
             //we add the most accurate ones again with probability of 5%. It means approximately every 20 generations
-            //if (Rnd.RandomBoolWithChance(0.05))
-            //{
-            //    for (var i = 0; i < _mostAccurateOrganismsSinceLastColonyReset.Length; i++)
-            //    {
-            //        if (_mostAccurateOrganismsSinceLastColonyReset[i] != null) _organisms[_organismsCount++] = _mostAccurateOrganismsSinceLastColonyReset[i];
-            //    }
-            //}
+            if (Rnd.RandomBoolWithChance(0.05))
+            {
+                for (var i = 0; i < _mostAccurateOrganismsSinceLastColonyReset.Length; i++)
+                {
+                    if (_mostAccurateOrganismsSinceLastColonyReset[i] != null) _organisms[_organismsCount++] = _mostAccurateOrganismsSinceLastColonyReset[i];
+                }
+            }
         }
         #endregion
 
@@ -673,6 +673,16 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                 //    }
                 //}
                 //move current colony into dead pool and null the _organisms array
+                //int frontCount = 0;
+                //for (int fc=0; fc<_organismsCount; fc++)
+                //{
+                //    if (_organisms[fc]!.Layer == -1)
+                //    {
+                //        frontCount++;
+                //        _organisms[fc]!.PrintCommandsInLine(_inputLabels, _inputsArray, _correctOutputs);
+                //    }
+                //}
+                //Console.WriteLine(frontCount);
                 Parallel.For(0, _organismsCount, i =>
                 {
                     //death (100% chance)
@@ -1094,20 +1104,26 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         Output.WriteLine();
     }
 
+    protected void ReevaluateAllOrganismScores()
+    {
+        Parallel.For(0, _organismsCount, i =>
+        {
+            var organism = _organisms[i];
+            if (organism == null) return;
+
+            organism.Score = 0;
+            organism.ScoreRecalcCount = 0;
+            organism.UpdateScoreByAveraging(_inputsArray, _correctOutputs, FitFunc);
+        });
+    }
+
     protected void OutputOrganismLengthAndScoreCsv()
     {
         var now = DateTime.Now;
         var fileName = $"{Output.FileName.Replace(".txt", "")}-organism-length-score-{now.Month:D2}-{now.Day:D2}-{now.Hour:D2}-{now.Minute:D2}-{now.Second:D2}.csv";
 
         Output.WriteLine("Re-evaluating organisms before CSV export...");
-        Parallel.For(0, _organismsCount, i =>
-        {
-            var organism = _organisms[i];
-            if (organism == null) return;
-            organism.Score = 0;
-            organism.ScoreRecalcCount = 0;
-            organism.UpdateScoreByAveraging(_inputsArray, _correctOutputs, FitFunc);
-        });
+        ReevaluateAllOrganismScores();
 
         using var streamWriter = new StreamWriter(fileName);
         streamWriter.WriteLine("Length,Score");
@@ -1123,7 +1139,6 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         Output.WriteLine($"Organism length/score CSV saved to {fileName}!");
         Output.WriteLine();
     }
-
     protected void LoadColony(bool combine = false)
     {
         #region Get file name from the user
@@ -1605,10 +1620,10 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
     #pragma warning restore IDE0044
 
     public const int ParetoMicrocosmSize = 100;//100;                //toggle for different sample sizes
-    public const int CrossoverLayerThreshold = 3;       //change the number of layers used for monte-carlo elite pareto pool 
-    public const int CrossoverPartnerPoolSize = 10_000; //size of monte-carlo elite pareto pool
+    public const int CrossoverLayerThreshold = 1;//3;       //change the number of layers used for monte-carlo elite pareto pool 
+    public const int CrossoverPartnerPoolSize = 50_000;//10_000; //size of monte-carlo elite pareto pool
 
-    public const float PerLayerOffspringGenerationDecayFactor = 1.5f;
+    public const float PerLayerOffspringGenerationDecayFactor = 2.0f;//1.5f;
     public const float ComplexityQuantizationFactor = 1.0f;
     public const int ComplexityMinValue = 5;
     #endregion

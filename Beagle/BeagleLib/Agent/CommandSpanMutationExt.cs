@@ -28,6 +28,7 @@ public static class CommandSpanMutationExt
         else if (randomPct < 99) mutationsCount = 11; // 1%
         else mutationsCount = 12; // 1%
         //mutationsCount = Rnd.Random.Next(2)+1;
+        //mutationsCount = Rnd.Random.Next(5) + 1;
         //mutationsCount = 1;
 
         for (var i = 0; i < mutationsCount; i++)
@@ -88,7 +89,7 @@ public static class CommandSpanMutationExt
 
         if (mutationType == MutationTypeEnum.Delete)
         {
-            if (Rnd.Random.Next(100) < 30) // large delete
+            if (Rnd.Random.Next(100) < 100 || length > BConfig.MaxScriptLength - 10)//30) // large delete
             {
                 var commandAtAddr = me[addr];
                 var opProps = commandAtAddr.Operation.GetOperationProperties();
@@ -304,7 +305,7 @@ public static class CommandSpanMutationExt
                 #endif
                 return 0;
             }
-            else if (length > BConfig.MaxScriptLength - 10 || Rnd.Random.Next(100) < 50) //small delete (we force it if within 10 commands from MaxScriptLength
+            else if (length > BConfig.MaxScriptLength - 10)// || Rnd.Random.Next(100) < 50) //small delete (we force it if within 10 commands from MaxScriptLength
             {
                 var commandAtAddr = me[addr];
 
@@ -492,7 +493,19 @@ public static class CommandSpanMutationExt
             var commandAtAddr = me[addr];
 
             //we don't modify adjunct copy operations directly
-            if (commandAtAddr.Operation == OpEnum.Copy) return 0;
+            if (commandAtAddr.Operation == OpEnum.Copy) //return 0;
+            {
+                int offset = 0;
+                var idx = me[addr].Idx;
+                var pasteAddr = me.GetPasteAddr(idx, addr);
+                int newCopyAddr = Rnd.Random.Next(pasteAddr-1)+1;
+                me.Insert(ref length, newCopyAddr, commandAtAddr);
+                if (newCopyAddr < addr) offset = 1;
+                me.RemoveAt(ref length, addr+offset);
+                if (newCopyAddr > addr) return 1;
+                return 0;
+
+            }
             // ToDo: maybe move copy to new address?
 
             //60% chance to modify existing const
