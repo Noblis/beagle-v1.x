@@ -26,3 +26,5 @@ copilot-chat/
 Beagle/Run/AppOutput*/
 FeynmanAppOutput*/
 *.testlog
+
+.glorious-cache/

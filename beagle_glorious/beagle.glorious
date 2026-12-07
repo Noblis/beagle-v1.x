@@ -1,0 +1,85 @@
+// Glorious BEAGLE — Idiomatic Pure-Glorious GPU Genetic Programming Engine
+//
+// Zero GC, zero C#, zero ILGPU, zero LLVM required (compiles with both LLVM and direct x86-64!).
+// Single-binary Host + Embedded RTX 3080 PTX (`#[gpu_kernel] #[launch_bounds(512, 2)] #[smem(2048)] #[fast_math]`).
+//
+// Usage:
+//   beagle [RunFeynman=1|2] [Quadratic] [Circle] [Benchmark] [StdFit] [StopAfterBirths=N] [ColonySize=N] [MaxGen=N] [--test]
+
+pub mod vm;
+pub mod genome;
+pub mod gpu;
+pub mod problems;
+pub mod engine;
+
+use std::vec::{Vec};
+use std::host::{run_host, println, eprintln, args, exit};
+use vm::{OP_LOAD, OP_SQUARE, OP_SIGN, OP_EXP, OP_SQRT, OP_CONST, OP_MUL, cmd_only, cmd_idx, cmd_const, eval_commands_f64, format_genome_latex, host_expf};
+use problems::{make_problem};
+use engine::{RunConfig, Notify, on_log, train_beagle};
+
+fn parse_usize_clean(s: &str, fallback: usize) -> usize {
+    let (bs, mut acc, mut any) = (s.as_bytes(), 0usize, false);
+    for_n(bs.len()) { i =>
+        let c = int(bs[i]);
+        if(c >= 48 and { c <= 57 }) { acc = acc * 10 + ((c - 48) as usize); any = true }
+        else when(c != 95) { return(fallback, @parse_usize_clean) }
+    };
+    if(any) { acc } else { fallback }
+}
+
+fn run_self_tests() -> Bool / {std::host::Console} {
+    // Test exact Feynman Eq1 Gaussian formula on our CPU VM: sqrt(exp(-theta^2)) * 0.39894228
+    let cmds = Vec::from_array([
+        cmd_idx(OP_LOAD, 0u32),
+        cmd_only(OP_SQUARE),
+        cmd_only(OP_SIGN),
+        cmd_only(OP_EXP),
+        cmd_only(OP_SQRT),
+        cmd_const(0.39894228f32),
+        cmd_only(OP_MUL)
+    ]);
+    let inputs = Vec::from_array([1.5f32]);
+    let got = eval_commands_f64(&inputs, 0, &cmds, 0, cmds.len());
+    let want = (host_expf(-1.5f32 * 1.5f32 * 0.5f32) / 2.50662827f32) as f64;
+    let diff = if(got > want) { got - want } else { want - got };
+    let labels = Vec::from_array([String::from("Theta")]);
+    println(str_cat(("Self-test Eq1 LaTeX: ", format_genome_latex(&cmds, &labels).as_str())).as_str());
+    diff < 0.00001
+}
+
+fn main() {
+    run_host({
+        let a = match(args()) { Ok(v) => v, Err(_) => Vec::new() };
+        let (mut problem_id, mut colony_override, mut stop_births, mut max_gen) = (1usize, 0usize, 2000000usize, 1000usize);
+        let (mut use_corr, mut test_only, mut seed) = (true, false, 1337u64);
+        for_range(1, a.len()) { i =>
+            let s = a[i].as_str();
+            if(s == "--test") { test_only = true }
+            else if(s == "StdFit" or { s == "stdfit" }) { use_corr = false }
+            else if(s == "Quadratic" or { s == "quadratic" }) { problem_id = 3 }
+            else if(s == "Circle" or { s == "circle" }) { problem_id = 4 }
+            else if(s == "Benchmark" or { s == "benchmark" }) { problem_id = 0 }
+            else if(s.starts_with("RunFeynman=")) { problem_id = parse_usize_clean(s.slice(11, s.len()), 1) }
+            else if(s.starts_with("StopAfterBirths=")) { stop_births = parse_usize_clean(s.slice(16, s.len()), 2000000) }
+            else if(s.starts_with("ColonySize=")) { colony_override = parse_usize_clean(s.slice(11, s.len()), 0) }
+            else if(s.starts_with("MaxGen=")) { max_gen = parse_usize_clean(s.slice(7, s.len()), 1000) }
+            else when(s.starts_with("Seed=")) { seed = parse_usize_clean(s.slice(5, s.len()), 1337) as u64 }
+        };
+        if(test_only) {
+            if(run_self_tests()) { println("BEAGLE_VM_TEST_OK") }
+            else { eprintln("BEAGLE_VM_TEST_FAIL"); exit(1i32) }
+        } else {
+            let spec = make_problem(problem_id, colony_override, use_corr);
+            let cfg = RunConfig { stop_after_births: stop_births, max_generations: max_gen, seed: seed };
+            let res = handle { train_beagle(&spec, &cfg) }() {
+                r => r,
+                on_log(msg) => println(msg.as_str())
+            };
+            match(res) {
+                Ok(_) => (),
+                Err(e) => eprintln(e.as_str()); exit(1i32)
+            }
+        }
+    })
+}
