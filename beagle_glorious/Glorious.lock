@@ -1,0 +1,8 @@
+# Written by glorious-build: each package of the build, where it came from,
+# and the hash of what was fetched. Not to be edited by hand.
+version = 2
+
+[[package]]
+name = "beagle"
+version = "4.0.0"
+source = "path+."

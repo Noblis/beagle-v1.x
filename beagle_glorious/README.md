@@ -60,6 +60,25 @@ Beyond data layout, the Glorious Stage 2 compiler itself generates tighter host 
 
 ## Building & Running
 
+### With `glorious-build` (Recommended — Full LTO + `-O3` + `-march=native` configured in [Glorious.toml](Glorious.toml))
+
+```sh
+cd beagle_glorious
+
+# Build with Full LTO + -O3 + -march=native + native CUDA PTX (from Glorious.toml)
+glorious-build build --release
+
+# Self-test CPU VM + LaTeX renderer
+glorious-build run --release -- --test
+
+# Run interactively (live ANSI TUI + [ESC] pause menu) or multi-GPU!
+glorious-build run --release -- RunFeynman=44 StopAfterMin=10
+glorious-build run --release -- RunFeynman=44 StopAfterMin=10 Gpu=0,1
+glorious-build run --release -- RunFeynman=44 StopAfterMin=10 Gpu=all NoEscMenu
+```
+
+### Or directly with `glorious2`
+
 From the Glorious compiler repository root:
 
 ```sh

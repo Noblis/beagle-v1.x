@@ -1,5 +1,7 @@
 .glorious-cache/
+target/
 logs_*/
 beagle-glo*
 engine_v2_saved.txt
 *.bak
+*.bgl

@@ -1,0 +1,15 @@
+[package]
+name = "beagle"
+version = "4.0.0"
+entry = "beagle.glorious"
+description = "Pure-Glorious GPU Genetic Programming / Symbolic Regression engine"
+
+[build]
+lto = "full"
+opt = 3
+cpu = "native"
+
+[profile.release]
+lto = "full"
+opt = 3
+cpu = "native"
