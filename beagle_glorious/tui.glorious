@@ -11,6 +11,8 @@ use crate::genome::{Colony, new_colony_cap};
 
 extern "C" {
     fn isatty(fd: i32) -> i32;
+    fn tcgetpgrp(fd: i32) -> i32;
+    fn getpgrp() -> i32;
     fn tcgetattr(fd: i32, termios_p: usize) -> i32;
     fn tcsetattr(fd: i32, optional_actions: i32, termios_p: usize) -> i32;
     fn poll(fds: usize, nfds: u64, timeout: i32) -> i32;
@@ -24,7 +26,11 @@ pub struct TermGuard {
 impl Use<[0, *]> for TermGuard {}
 
 pub fn tui_is_tty() -> Bool {
-    unsafe { isatty(0i32) != 0i32 and { isatty(1i32) != 0i32 } }
+    unsafe {
+        isatty(0i32) != 0i32
+            and { isatty(1i32) != 0i32 }
+            and { let fg = tcgetpgrp(0i32); fg < 0i32 or { fg == getpgrp() } }
+    }
 }
 
 pub fn tui_enter(enable: Bool) -> TermGuard {
