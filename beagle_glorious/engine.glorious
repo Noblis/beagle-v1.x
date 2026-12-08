@@ -8,7 +8,7 @@
 //   - Exact CPU double-precision linear regression `(scale, offset)` & 128-point 0.1% validation
 
 use std::vec::{Vec};
-use std::host::{Console, Clock, println, monotonic};
+use std::host::{Console, Clock, FileRead, FileWrite, print, println, monotonic};
 use crate::vm::{
     MAX_SCRIPT_LEN, MAX_SCORE, OP_ADD, OP_MUL,
     cmd_only, cmd_const, is_valid_f64, eval_commands_f64, fmt_f64, format_genome_inline, format_genome_latex
@@ -20,6 +20,10 @@ use crate::genome::{
 };
 use crate::gpu::{GpuPool, open_gpu_pool, close_gpu_pool, score_colony_gpus};
 use crate::problems::{ProblemSpec, sample_experiments};
+use crate::tui::{
+    TermGuard, tui_enter, tui_pause_raw, tui_resume_raw, tui_leave, tui_poll_key, tui_read_line,
+    ansi_init, ansi_show_cursor, ansi_hide_cursor, render_dashboard, save_colony_bin, load_colony_bin
+};
 
 const MICROCOSM_SIZE: usize = 100;
 const DECAY_FACTOR: f64 = 1.5;
@@ -46,6 +50,7 @@ pub struct RunConfig {
     pub log_every_sec: usize,
     pub seed: u64,
     pub gpus: Vec<i32>,
+    pub interactive: Bool,
     pub quiet: Bool
 }
 
@@ -619,7 +624,7 @@ fn target_colony_size(spec: &ProblemSpec, g_rel: usize) -> usize {
     }
 }
 
-pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, String> / {Console, Clock, Notify} {
+pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, String> / {Console, Clock, FileRead, FileWrite, Notify} {
     let n_cpu = os_available_parallelism();
     let workers = if(n_cpu < 1i64) { 1usize } else if(n_cpu > 64i64) { 64usize } else { n_cpu as usize };
     let ni = spec.labels.len();
@@ -634,7 +639,11 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
         Err(e) => return(Err(e), @train_beagle)
     };
     let fit_name = if(spec.use_corr_fit) { "CorrelationFitFunc" } else { "StdFitFunc" };
-    when(not(cfg.quiet)) {
+    let term = tui_enter(cfg.interactive and { not(cfg.quiet) });
+    if(term.active) {
+        print(ansi_init());
+        println(str_cat(("\x1b[1;36mGlorious BEAGLE v4\x1b[0m: Initializing ", spec.initial_colony_size, " organisms for ", spec.name.as_str(), "-", fit_name, " on ", workers, " CPU(s) & ", gpu.summary.as_str(), " (seed=", cfg.seed as i64, ")...")).as_str())
+    } else when(not(cfg.quiet)) {
         on_log(str_cat(("Glorious BEAGLE v4: Running ", spec.name.as_str(), "-", fit_name, " on ", workers, " CPU(s) & ", gpu.summary.as_str(), " (seed=", cfg.seed as i64, ")")))
     };
 
@@ -643,12 +652,15 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
     let mut col = create_initial_colony(spec.initial_colony_size, cfg.seed, ni, &spec.allowed_ops, spec.n_adjunct, true);
     let mut next_col = empty_colony();
     let init_ms = (monotonic() - t_init0) / 1000000;
-    when(not(cfg.quiet)) {
+    when(not(cfg.quiet) and { not(term.active) }) {
         on_log(str_cat(("Created initial colony of ", col.count, " organisms (", col.cmds.len(), " cmds) in ", init_ms, " ms")))
     };
 
     let t_train0 = monotonic();
+    let mut paused_ns = 0i64;
     let mut last_log_ms = init_ms;
+    let mut last_tui_ms = 0i64;
+    let mut force_reset = false;
     let mut total_births = col.count;
     let mut best_ever = BestGenome { cmds: Vec::new(), score: -2147483647i32, recalc_count: 0, birth_found: 0, time_ms: 0, verified: false };
     let mut hof: Vec<Elite> = Vec::new();
@@ -788,12 +800,15 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
 
             // 5. Stagnation reset OR NSGA-II Pareto reproduction
             when(not(done)) {
-                let do_reset = cfg.reset_after_births > 0
-                    and { total_births >= births_at_highest + cfg.reset_after_births };
+                let do_reset = force_reset or {
+                    cfg.reset_after_births > 0
+                        and { total_births >= births_at_highest + cfg.reset_after_births }
+                };
+                force_reset = false;
                 if(do_reset) {
                     reset_count = reset_count + 1;
-                    let el_s = (monotonic() - t_init0) / 1000000000;
-                    when(not(cfg.quiet)) {
+                    let el_s = (monotonic() - t_init0 - paused_ns) / 1000000000;
+                    when(not(cfg.quiet) and { not(term.active) }) {
                         on_log(str_cat((
                             "[", el_s, "s] Resetting colony fresh #", reset_count, " at gen ", gen,
                             " (no progress for ", total_births - births_at_highest, " births; since_reset=", highest_since_reset as i64,
@@ -861,21 +876,132 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
 
             let gen_ms = (monotonic() - t_g0) / 1000000;
             let cpu_ms = gen_ms - gpu_ms;
-            let elapsed_ms = (monotonic() - t_init0) / 1000000;
-            let should_log = not(cfg.quiet) and {
-                cfg.log_every_sec == 0
-                or { gen <= 3 }
-                or { done }
-                or { elapsed_ms - last_log_ms >= (cfg.log_every_sec as i64) * 1000i64 }
-            };
-            when(should_log) {
-                last_log_ms = elapsed_ms;
-                let cur_top = if(hof.len() > 0) { hof[0].avg_score as i64 } else { best_sc as i64 };
-                on_log(str_cat((
-                    ("[", elapsed_ms / 1000, "s] Gen ", gen, " (r", reset_count, "): GPU ", gpu_ms, "ms CPU ", cpu_ms, "ms | "),
-                    ("col ", col.count, ", births ", total_births, " | top=", cur_top, " ever=", best_ever.score as i64),
-                    ("/", max_gen_score as i64, " (len ", best_ever.cmds.len(), ", maxval=", best_val_pass, "/128)")
-                )))
+            let elapsed_ms = (monotonic() - t_init0 - paused_ns) / 1000000;
+            if(term.active) {
+                when(gen <= 3 or { done } or { elapsed_ms - last_tui_ms >= 200i64 }) {
+                    last_tui_ms = elapsed_ms;
+                    let cur_top = if(hof.len() > 0) { hof[0].avg_score } else { best_sc };
+                    let target_sz = target_colony_size(spec, gen - gen_at_reset);
+                    let best_inline = if(best_ever.cmds.len() > 0) { format_genome_inline(&best_ever.cmds, &spec.labels) } else { String::from("(none)") };
+                    let best_latex = if(best_ever.cmds.len() > 0) { format_genome_latex(&best_ever.cmds, &spec.labels) } else { String::from("(none)") };
+                    let mut hof_lines: Vec<String> = Vec::new();
+                    let show_n = if(hof.len() < 5) { hof.len() } else { 5 };
+                    for_n(show_n) { hi =>
+                        let h = &hof[hi];
+                        let fl = format_genome_inline(&h.cmds, &spec.labels);
+                        Vec::push(&mut hof_lines, str_cat(("#", hi + 1, " ", h.avg_score as i64, " (x", h.recalc_count, ", len ", h.cmds.len(), ") ", fl.as_str())))
+                    };
+                    let dash = render_dashboard(
+                        spec.name.as_str(), fit_name, workers, gpu.summary.as_str(), cfg.seed,
+                        elapsed_ms, gen, reset_count, gpu_ms, cpu_ms, col.count, target_sz, total_births,
+                        cur_top, best_ever.score, max_gen_score, best_ever.recalc_count, best_ever.cmds.len(),
+                        best_val_pass, best_inline.as_str(), best_latex.as_str(), &hof_lines
+                    );
+                    print(dash.as_str())
+                };
+                // Non-blocking keyboard poll for [ESC] / [P] pause menu or [Q] quit!
+                let key = tui_poll_key(&term);
+                if(key == 113i32 or { key == 81i32 }) {
+                    done = true
+                } else when(key == 27i32 or { key == 112i32 } or { key == 80i32 }) {
+                    let t_pause0 = monotonic();
+                    tui_pause_raw(&term);
+                    print(ansi_show_cursor());
+                    println("\n\x1b[1;33mEvolution paused...\x1b[0m\n");
+                    let mut in_menu = true;
+                    while({ in_menu }) {
+                        println("  [Q]uit & verify");
+                        println("  Resu[M]e evolution");
+                        println("  [D]isplay best organism (inline & LaTeX)");
+                        println("  [V]erify best organism (128-pt fresh test)");
+                        println("  [H]all of Fame (Top 8)");
+                        println("  [R]eset colony fresh");
+                        println("  [S]ave colony to file");
+                        println("  [L]oad & replace colony from file");
+                        print("Please choose: ");
+                        let choice = tui_read_line();
+                        let ch = choice.as_str();
+                        println("");
+                        if(ch == "q" or { ch == "Q" }) {
+                            done = true; in_menu = false
+                        } else if(ch == "m" or { ch == "M" } or { ch == "" }) {
+                            println("Resuming evolution...");
+                            in_menu = false
+                        } else if(ch == "d" or { ch == "D" }) {
+                            if(best_ever.cmds.len() > 0) {
+                                let mut full = build_full_cmds(spec, &best_ever.cmds, &inputs, &targets);
+                                println(str_cat(("Inline: ", format_genome_inline(&full, &spec.labels).as_str())).as_str());
+                                println(str_cat(("LaTeX:  ", format_genome_latex(&full, &spec.labels).as_str())).as_str());
+                                free_vec(&mut full)
+                            } else { println("No best organism yet.") };
+                            println("")
+                        } else if(ch == "v" or { ch == "V" }) {
+                            if(best_ever.cmds.len() > 0) {
+                                let (vok, vp, mut full) = try_verify_fresh(spec, &best_ever.cmds, int_wrapping_add(gen_seed, 555555u64));
+                                let tag = if(vok) { "VERIFIED" } else { "NOT-VERIFIED" };
+                                println(str_cat(("Validation (0.1% tol): ", vp, "/128 passed [", tag, "]")).as_str());
+                                println(str_cat(("LaTeX: ", format_genome_latex(&full, &spec.labels).as_str())).as_str());
+                                free_vec(&mut full)
+                            } else { println("No best organism yet.") };
+                            println("")
+                        } else if(ch == "h" or { ch == "H" }) {
+                            let show_h = if(hof.len() < 8) { hof.len() } else { 8 };
+                            for_n(show_h) { hi =>
+                                let h = &hof[hi];
+                                println(str_cat(("  #", hi + 1, " score=", h.avg_score as i64, " x", h.recalc_count, " len=", h.cmds.len(), " | ", format_genome_inline(&h.cmds, &spec.labels).as_str())).as_str())
+                            };
+                            println("")
+                        } else if(ch == "r" or { ch == "R" }) {
+                            force_reset = true;
+                            println("Scheduled fresh colony reset on next generation. Resuming...");
+                            in_menu = false
+                        } else if(ch == "s" or { ch == "S" }) {
+                            print("Save colony path [colony.bgl]: ");
+                            let p_in = tui_read_line();
+                            let path = if(p_in.len() > 0) { p_in } else { String::from("colony.bgl") };
+                            match(save_colony_bin(path.as_str(), &col)) {
+                                Ok(nb) => println(str_cat(("Saved ", col.count, " organisms (", nb, " bytes) to ", path.as_str())).as_str()),
+                                Err(e) => println(e.as_str())
+                            };
+                            println("")
+                        } else if(ch == "l" or { ch == "L" }) {
+                            print("Load colony path [colony.bgl]: ");
+                            let p_in = tui_read_line();
+                            let path = if(p_in.len() > 0) { p_in } else { String::from("colony.bgl") };
+                            match(load_colony_bin(path.as_str())) {
+                                Ok(loaded) =>
+                                    free_colony(&mut col);
+                                    col = loaded;
+                                    println(str_cat(("Loaded ", col.count, " organisms (", col.cmds.len(), " cmds) from ", path.as_str())).as_str()),
+                                Err(e) => println(e.as_str())
+                            };
+                            println("")
+                        } else {
+                            println("Invalid input. Choose Q, M, D, V, H, R, S, or L.\n")
+                        }
+                    };
+                    paused_ns = paused_ns + (monotonic() - t_pause0);
+                    when(not(done)) {
+                        tui_resume_raw(&term);
+                        print(ansi_hide_cursor())
+                    }
+                }
+            } else {
+                let should_log = not(cfg.quiet) and {
+                    cfg.log_every_sec == 0
+                    or { gen <= 3 }
+                    or { done }
+                    or { elapsed_ms - last_log_ms >= (cfg.log_every_sec as i64) * 1000i64 }
+                };
+                when(should_log) {
+                    last_log_ms = elapsed_ms;
+                    let cur_top = if(hof.len() > 0) { hof[0].avg_score as i64 } else { best_sc as i64 };
+                    on_log(str_cat((
+                        ("[", elapsed_ms / 1000, "s] Gen ", gen, " (r", reset_count, "): GPU ", gpu_ms, "ms CPU ", cpu_ms, "ms | "),
+                        ("col ", col.count, ", births ", total_births, " | top=", cur_top, " ever=", best_ever.score as i64),
+                        ("/", max_gen_score as i64, " (len ", best_ever.cmds.len(), ", maxval=", best_val_pass, "/128)")
+                    )))
+                }
             };
 
             when(cfg.stop_after_births > 0 and { total_births > cfg.stop_after_births }) { done = true };
@@ -886,6 +1012,8 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
         free_vec(&mut targets)
     };
 
+    when(term.active) { print(ansi_show_cursor()); println("") };
+    tui_leave(term);
     free_colony(&mut col);
     free_colony(&mut next_col);
     hof_free_all(&mut hof);

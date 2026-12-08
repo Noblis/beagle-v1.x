@@ -6,12 +6,14 @@
 // Usage:
 //   beagle [RunFeynman=1..100] [Quadratic] [Circle] [Benchmark] [StdFit]
 //          [StopAfterBirths=N] [StopAfterSec=N] [StopAfterMin=N] [ResetAfterBirths=N]
-//          [ColonySize=N] [MaxGen=N] [Seed=N] [Gpu=0,1|all] [LogEverySec=N] [Quiet] [--test]
+//          [ColonySize=N] [MaxGen=N] [Seed=N] [Gpu=0,1|all] [LogEverySec=N]
+//          [NoEscMenu] [Tui] [Quiet] [--test]
 
 pub mod vm;
 pub mod genome;
 pub mod gpu;
 pub mod problems;
+pub mod tui;
 pub mod engine;
 
 use std::vec::{Vec};
@@ -105,12 +107,14 @@ fn main() {
         let a = match(args()) { Ok(v) => v, Err(_) => Vec::new() };
         let (mut problem_id, mut colony_override, mut stop_births, mut stop_sec, mut max_gen) = (1usize, 0usize, 0usize, 0usize, 1000000usize);
         let (mut reset_births, mut log_every_sec) = (600000000usize, 0usize);
-        let (mut use_corr, mut test_only, mut quiet, mut seed) = (true, false, false, 1337u64);
+        let (mut use_corr, mut test_only, mut quiet, mut no_esc_menu, mut force_tui, mut seed) = (true, false, false, false, false, 1337u64);
         let mut gpus: Vec<i32> = Vec::from_array([0i32]);
         for_range(1, a.len()) { i =>
             let s = a[i].as_str();
             if(s == "--test") { test_only = true }
             else if(s == "Quiet" or { s == "quiet" } or { s == "--quiet" }) { quiet = true }
+            else if(s == "NoEscMenu" or { s == "noescmenu" } or { s == "--no-tui" } or { s == "NoTui" }) { no_esc_menu = true }
+            else if(s == "Tui" or { s == "tui" } or { s == "--tui" }) { force_tui = true }
             else if(s == "StdFit" or { s == "stdfit" }) { use_corr = false }
             else if(s == "Quadratic" or { s == "quadratic" }) { problem_id = 101 }
             else if(s == "Circle" or { s == "circle" }) { problem_id = 102 }
@@ -135,10 +139,12 @@ fn main() {
             if(run_self_tests()) { println("BEAGLE_VM_TEST_OK") }
             else { eprintln("BEAGLE_VM_TEST_FAIL"); exit(1i32) }
         } else {
+            let interactive = not(quiet) and { not(no_esc_menu) } and { force_tui or { log_every_sec == 0 } };
             let spec = make_problem(problem_id, colony_override, use_corr);
             let cfg = RunConfig {
                 stop_after_births: stop_births, stop_after_sec: stop_sec, max_generations: max_gen,
-                reset_after_births: reset_births, log_every_sec: log_every_sec, seed: seed, gpus: gpus, quiet: quiet
+                reset_after_births: reset_births, log_every_sec: log_every_sec, seed: seed, gpus: gpus,
+                interactive: interactive, quiet: quiet
             };
             let res = handle { train_beagle(&spec, &cfg) }() {
                 r => r,

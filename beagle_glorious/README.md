@@ -11,7 +11,8 @@ A ground-up, idiomatic pure-Glorious rewrite of Noblis's [BEAGLE](https://github
 | [gpu.glorious](gpu.glorious) | 780 | `#[gpu_kernel] #[launch_bounds(512, 2)] #[smem(2048)] #[fast_math]` PTX kernels using `std::num::FastF32` operators, cooperative smem bytecode cache, 2-tier 8-register TOS + `#[inline(never)]` `.local` fallback, packed fused warp-shuffle reductions, affine `Use<[0, 1]>` multi-GPU `GpuPool` (`Gpu=0,1` / `Gpu=all`) |
 | [engine.glorious](engine.glorious) | 934 | Algebraic `effect Notify`, O(N) Pareto Front 0 + O(1)-lookup Microcosm Pareto Layer table, parallel reproduction, CPU `f64` linear regression & 128-point validation |
 | [problems.glorious](problems.glorious) | 104 | Complete AI Feynman 100 (`Eq1`–`Eq100` in [problems/feynman100.glorious](problems/feynman100.glorious)), `QuadraticEq`, `AreaOfCircle`, `Benchmark` |
-| [beagle.glorious](beagle.glorious) | 150 | CLI entry point (`RunFeynman=1..100`, `StopAfterMin/Sec/Births`, `ResetAfterBirths`, `Gpu=0,1\|all`, `LogEverySec`, `Seed`) & exact `Eq1`/`Eq44`/`Eq90` `128/128` self-test (`--test`) |
+| [tui.glorious](tui.glorious) | 220 | Zero-flicker ANSI live dashboard, affine `Use<[0, 1]>` `TermGuard` (`termios` + non-blocking `poll`), interactive `[ESC]` pause menu (`[Q]uit`, `Resu[M]e`, `[D]isplay`, `[V]erify`, `[H]OF`, `[R]eset`, `[S]ave`/`[L]oad` binary colony snapshots) |
+| [beagle.glorious](beagle.glorious) | 155 | CLI entry point (`RunFeynman=1..100`, `StopAfterMin/Sec/Births`, `ResetAfterBirths`, `Gpu=0,1\|all`, `NoEscMenu`, `Tui`, `LogEverySec`, `Seed`) & exact `Eq1`/`Eq44`/`Eq90` `128/128` self-test (`--test`) |
 
 ## Key v4 Upgrades (Zero-Saturation GPU + Fast Deep-Script VM + Exact Noblis Engine)
 1. **Zero-Saturation Orthogonal-Residual GPU Correlation (`gpu.glorious`):** Computes $u = 1 - r^2 = \sum (dy_i - \frac{s_{xy}}{s_{xx}} dx_i)^2 / s_{yy}$ via hardware `fma.rn.f32` and subtracts the exact integer deficit $512{,}000{,}000 - \text{round}(512{,}000{,}000 \cdot u(4 - u(6 - u(4 - u))))$ — full FP32 speed with single-integer resolution down to $1 - r^2 \sim 10^{-10}$ (zero `f32` saturation near `512,000,000`).
@@ -74,10 +75,10 @@ GLORIOUS_BACKEND=x86 glorious2 native /path/to/beagle-glorious/beagle_glorious/b
 # Self-test CPU VM + LaTeX renderer
 ./beagle-glo --test
 
-# Full 5M-organism Feynman Eq1 benchmark (single GPU or multi-GPU!)
+# Full 5M-organism Feynman Eq1 benchmark (interactive ANSI TUI on TTY; add NoEscMenu for batch logs)
 ./beagle-glo RunFeynman=1 StopAfterBirths=2000000
 ./beagle-glo RunFeynman=44 StopAfterMin=10 Gpu=0,1
-./beagle-glo RunFeynman=44 StopAfterMin=10 Gpu=all
+./beagle-glo RunFeynman=44 StopAfterMin=10 Gpu=all NoEscMenu
 
 # Other problems & options
 ./beagle-glo Circle ColonySize=50000 StopAfterBirths=500000 MaxGen=10
