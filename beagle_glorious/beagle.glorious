@@ -25,6 +25,7 @@ use vm::{
 use problems::{make_problem, sample_experiments};
 use genome::{with_rng};
 use engine::{RunConfig, Notify, on_log, train_beagle, build_full_cmds, validate_best};
+use tui::{tui_is_tty};
 
 fn ascii_lower(s: &str) -> String {
     let bs = s.as_bytes();
@@ -147,12 +148,12 @@ fn main() {
             else when(s.starts_with("seed=")) { seed = parse_usize_clean(raw.slice(5, raw.len()), 1337) as u64 }
         };
         when(seed == 0u64) { seed = (monotonic() as u64) };
-        when(stop_births == 0 and { stop_sec == 0 } and { max_gen == 1000000 }) { stop_sec = 60 };
+        let interactive = force_tui or { not(quiet) and { not(no_esc_menu) } };
+        when(not(interactive and { tui_is_tty() }) and { stop_births == 0 } and { stop_sec == 0 } and { max_gen == 1000000 }) { stop_sec = 60 };
         if(test_only) {
             if(run_self_tests()) { println("BEAGLE_VM_TEST_OK") }
             else { eprintln("BEAGLE_VM_TEST_FAIL"); exit(1i32) }
         } else {
-            let interactive = force_tui or { not(quiet) and { not(no_esc_menu) } };
             let spec = make_problem(problem_id, colony_override, use_corr);
             let cfg = RunConfig {
                 stop_after_births: stop_births, stop_after_sec: stop_sec, max_generations: max_gen,

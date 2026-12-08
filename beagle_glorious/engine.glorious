@@ -652,7 +652,15 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
     let mut col = create_initial_colony(spec.initial_colony_size, cfg.seed, ni, &spec.allowed_ops, spec.n_adjunct, true);
     let mut next_col = empty_colony();
     let init_ms = (monotonic() - t_init0) / 1000000;
-    when(not(cfg.quiet) and { not(term.active) }) {
+    if(term.active) {
+        let hof0: Vec<String> = Vec::new();
+        let dash0 = render_dashboard(
+            spec.name.as_str(), fit_name, workers, gpu.summary.as_str(), cfg.seed,
+            init_ms, 0, 0, 0i64, init_ms, col.count, spec.initial_colony_size, col.count,
+            0i32, 0i32, max_gen_score, 0, 0, 0, "(scoring Gen 1 on GPU...)", "(initializing)", &hof0
+        );
+        print(dash0.as_str())
+    } else when(not(cfg.quiet)) {
         on_log(str_cat(("Created initial colony of ", col.count, " organisms (", col.cmds.len(), " cmds) in ", init_ms, " ms")))
     };
 
