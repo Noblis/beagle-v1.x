@@ -67,16 +67,20 @@ pub fn tui_leave(g: TermGuard) {
     }
 }
 
-// Non-blocking stdin key poll; returns byte value (e.g. 27 = ESC, 112 = 'p', 113 = 'q') or -1.
+// Non-blocking stdin key poll; returns byte value (e.g. 27 = bare ESC, 112 = 'p', 113 = 'q') or -1.
+// Ignores multi-byte terminal escape sequences (e.g. VS Code/xterm.js focus `\x1b[I`/`\x1b[O`, arrows).
 pub fn tui_poll_key(g: &TermGuard) -> i32 {
     when(not(g.active)) { return(-1i32, @tui_poll_key) };
     // struct pollfd { fd: i32 = 0, events: i16 = POLLIN (1), revents: i16 = 0 }
     let mut pfd = [0i32, 1i32];
     let rc = unsafe { poll(ptr_address(ptr_const(fixed_ptr(&pfd))), 1u64, 0i32) };
-    if(rc <= 0i32) { -1i32 } else {
+    let revents = int_and(int_shr(pfd[1], 16i32), 65535i32);
+    if(rc <= 0i32 or { int_and(revents, 1i32) == 0i32 }) { -1i32 } else {
         let mut buf = [0u8; 16];
         let n = unsafe { read(0i32, ptr_address(ptr_const(fixed_ptr(&buf))), 16usize) };
-        if(n <= 0i64) { -1i32 } else { int(buf[0]) as i32 }
+        if(n <= 0i64) { -1i32 }
+        else if(int(buf[0]) == 27 and { n > 1i64 }) { -1i32 }
+        else { int(buf[0]) as i32 }
     }
 }
 
