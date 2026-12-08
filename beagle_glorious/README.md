@@ -12,7 +12,8 @@ A ground-up, idiomatic pure-Glorious rewrite of Noblis's [BEAGLE](https://github
 | [engine.glorious](engine.glorious) | 934 | Algebraic `effect Notify`, O(N) Pareto Front 0 + O(1)-lookup Microcosm Pareto Layer table, parallel reproduction, CPU `f64` linear regression & 128-point validation |
 | [problems.glorious](problems.glorious) | 104 | Complete AI Feynman 100 (`Eq1`–`Eq100` in [problems/feynman100.glorious](problems/feynman100.glorious)), `QuadraticEq`, `AreaOfCircle`, `Benchmark` |
 | [tui.glorious](tui.glorious) | 220 | Zero-flicker ANSI live dashboard, affine `Use<[0, 1]>` `TermGuard` (`termios` + non-blocking `poll`), interactive `[ESC]` pause menu (`[Q]uit`, `Resu[M]e`, `[D]isplay`, `[V]erify`, `[H]OF`, `[R]eset`, `[S]ave`/`[L]oad` binary colony snapshots) |
-| [beagle.glorious](beagle.glorious) | 155 | CLI entry point (`RunFeynman=1..100`, `StopAfterMin/Sec/Births`, `ResetAfterBirths`, `Gpu=0,1\|all`, `NoEscMenu`, `Tui`, `LogEverySec`, `Seed`) & exact `Eq1`/`Eq44`/`Eq90` `128/128` self-test (`--test`) |
+| [beagle.glorious](beagle.glorious) | 178 | CLI entry point (`RunFeynman=1..100`, `StopAfterMin/Sec/Births`, `ResetAfterBirths`, `Gpu=all\|0,1` default `all`, `NoEarlyStop`, `SaveLog`/`LogDir`, `NoEscMenu`, `Tui`, `Seed`) & exact `--test` |
+| [feynman100_suite.glorious](feynman100_suite.glorious) | 345 | Pure-Glorious `feynman100` `[[bin]]` port of Noblis `RunFullFeynman100Suite`: 4-tier `Easy (1m) -> Medium (4m) -> Hard (10m) -> VeryHard (30m)` ladder, all-GPU default, C#-faithful stop/verify & `AppOutput/` -> `FeynmanAppOutput_<ts>/` logging |
 
 ## Key v4 Upgrades (Zero-Saturation GPU + Fast Deep-Script VM + Exact Noblis Engine)
 1. **Zero-Saturation Orthogonal-Residual GPU Correlation (`gpu.glorious`):** Computes $u = 1 - r^2 = \sum (dy_i - \frac{s_{xy}}{s_{xx}} dx_i)^2 / s_{yy}$ via hardware `fma.rn.f32` and subtracts the exact integer deficit $512{,}000{,}000 - \text{round}(512{,}000{,}000 \cdot u(4 - u(6 - u(4 - u))))$ — full FP32 speed with single-integer resolution down to $1 - r^2 \sim 10^{-10}$ (zero `f32` saturation near `512,000,000`).
@@ -68,16 +69,20 @@ Beyond data layout, the Glorious Stage 2 compiler itself generates tighter host 
 ```sh
 cd beagle_glorious
 
-# Build with Full LTO + -O3 + -march=native + native CUDA PTX (from Glorious.toml)
+# Build BOTH binaries (`target/bin/beagle` & `target/bin/feynman100`) with Full LTO + -O3 + -march=native + native CUDA PTX
 glorious-build build --release
 
 # Self-test CPU VM + LaTeX renderer
 glorious-build run --release -- --test
 
-# Run interactively (live ANSI TUI + [ESC] pause menu) or multi-GPU!
+# Run a single equation (defaults to using all available CUDA GPUs; live ANSI TUI + [ESC] pause menu)
 glorious-build run --release -- RunFeynman=44 StopAfterMin=10
-glorious-build run --release -- RunFeynman=44 StopAfterMin=10 Gpu=0,1
-glorious-build run --release -- RunFeynman=44 StopAfterMin=10 Gpu=all NoEscMenu
+glorious-build run --release -- RunFeynman=44 StopAfterMin=10 Gpu=0,1 SaveLog
+
+# Run the full C#-faithful Feynman 100 4-tier suite (Easy 1m -> Medium 4m -> Hard 10m -> VeryHard 30m, all GPUs, AppOutput/ -> FeynmanAppOutput_<ts>/)
+glorious-build run --release --bin feynman100
+glorious-build run --release --bin feynman100 -- Eq=44,90 Hard=44,90 Gpu=all
+glorious-build run --release --bin feynman100 -- Eq=1..10 EarlyStop NoEscMenu
 ```
 
 ### Or directly with `glorious2`

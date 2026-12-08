@@ -8,7 +8,7 @@
 //   - Exact CPU double-precision linear regression `(scale, offset)` & 128-point 0.1% validation
 
 use std::vec::{Vec};
-use std::host::{Console, Clock, FileRead, FileWrite, print, println, monotonic};
+use std::host::{Console, Clock, FileRead, FileWrite, FileChange, print, println, monotonic, now, make_dir, write_text};
 use crate::vm::{
     MAX_SCRIPT_LEN, MAX_SCORE, OP_ADD, OP_MUL,
     cmd_only, cmd_const, is_valid_f64, eval_commands_f64, fmt_f64, format_genome_inline, format_genome_latex
@@ -51,7 +51,58 @@ pub struct RunConfig {
     pub seed: u64,
     pub gpus: Vec<i32>,
     pub interactive: Bool,
-    pub quiet: Bool
+    pub quiet: Bool,
+    pub no_early_stop: Bool,
+    pub log_dir: String
+}
+
+fn push_2d(out: &mut String, v: i64) {
+    let x = if(v < 0) { 0 } else { v };
+    when(x < 10) { out.push_str("0") };
+    out.push_str(x.to_string().as_str())
+}
+
+// Civil date/time from Unix epoch seconds (Howard Hinnant algorithm, UTC).
+// `sep = "-"` -> `YYYY-MM-DD-HH-MM-SS`; `sep = " "` -> `YYYY-MM-DD HH:MM:SS UTC`.
+pub fn format_epoch_timestamp(epoch_sec: i64, sep: &str) -> String {
+    let secs = if(epoch_sec < 0) { 0 } else { epoch_sec };
+    let z = secs / 86400 + 719468;
+    let rem = secs % 86400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let era = (if(z >= 0) { z } else { z - 146096 }) / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y0 = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if(mp < 10) { mp + 3 } else { mp - 9 };
+    let y = if(m <= 2) { y0 + 1 } else { y0 };
+    let mut out = y.to_string();
+    out.push_str("-"); push_2d(&mut out, m);
+    out.push_str("-"); push_2d(&mut out, d);
+    out.push_str(sep);
+    if(sep == "-") {
+        push_2d(&mut out, hh); out.push_str("-"); push_2d(&mut out, mm); out.push_str("-"); push_2d(&mut out, ss)
+    } else {
+        push_2d(&mut out, hh); out.push_str(":"); push_2d(&mut out, mm); out.push_str(":"); push_2d(&mut out, ss);
+        out.push_str(" UTC")
+    };
+    out
+}
+
+pub fn format_duration_hms(ms: i64) -> String {
+    let s0 = if(ms < 0) { 0 } else { ms / 1000 };
+    let h = s0 / 3600;
+    let m = (s0 % 3600) / 60;
+    let s = s0 % 60;
+    let mut out = String::new();
+    push_2d(&mut out, h); out.push_str(":");
+    push_2d(&mut out, m); out.push_str(":");
+    push_2d(&mut out, s);
+    out
 }
 
 struct Elite {
@@ -428,6 +479,58 @@ pub fn build_full_cmds(spec: &ProblemSpec, cmds: &Vec<u64>, inputs: &Vec<f32>, t
     } else { clone(cmds) }
 }
 
+pub fn validate_best_report(spec: &ProblemSpec, cmds: &Vec<u64>, seed: u64, fit_name: &str) -> (usize, usize, String) {
+    let n_val = 128usize;
+    let (mut inputs, mut targets) = with_rng(seed) { sample_experiments(spec, n_val) };
+    let ni = spec.labels.len();
+    let mut passed = 0usize;
+    let mut rep = String::with_capacity(8192);
+    for_n(n_val) { i =>
+        rep.push_str("IN: ");
+        for_n(ni) { j =>
+            rep.push_str(spec.labels[j].as_str());
+            rep.push_str("=");
+            rep.push_str(fmt_f64(inputs[i * ni + j] as f64).as_str());
+            rep.push_str("; ")
+        };
+        let pred = eval_commands_f64(&inputs, i * ni, cmds, 0, cmds.len());
+        let tgt = targets[i] as f64;
+        let pv = is_valid_f64(pred);
+        let tv = is_valid_f64(tgt);
+        let pred_s = if(pv) { fmt_f64(pred) } else { String::from("NaN") };
+        let tgt_s = if(tv) { fmt_f64(tgt) } else { String::from("NaN") };
+        rep.push_str("OUT: ");
+        rep.push_str(pred_s.as_str());
+        rep.push_str(" (model) vs. ");
+        rep.push_str(tgt_s.as_str());
+        rep.push_str(" (target)");
+        if(pv and { tv }) {
+            let err = if(abs_f64(tgt) < 0.00005 and { abs_f64(pred) < 0.00005 }) { 0.0 }
+                else { abs_f64(pred / tgt - 1.0) };
+            if(err <= 0.001) {
+                passed = passed + 1
+            } else {
+                rep.push_str(" <- ERROR: Tolerance of 1/10 of 1% exceeded (");
+                rep.push_str(fmt_f64(err).as_str());
+                rep.push_str(")!")
+            }
+        } else if(not(pv) and { not(tv) }) {
+            passed = passed + 1
+        } else {
+            rep.push_str(" <- ERROR: Valid/Invalid mismatch!")
+        };
+        rep.push_str("\n")
+    };
+    rep.push_str("\n");
+    let vtag = if(passed == n_val) { "Model Validated" } else { "Model NOT Validated" };
+    rep.push_str(str_cat((
+        spec.name.as_str(), "-", fit_name, " ", vtag,
+        " to Tolerance of 1/10 of 1% using ", n_val, " new data points (~25% of ", spec.experiments_per_gen, " experiments)\n"
+    )).as_str());
+    free_vec(&mut inputs); free_vec(&mut targets);
+    (passed, n_val, rep)
+}
+
 pub fn validate_best(spec: &ProblemSpec, cmds: &Vec<u64>, seed: u64) -> (usize, usize) {
     let n_val = 128usize;
     let (mut inputs, mut targets) = with_rng(seed) { sample_experiments(spec, n_val) };
@@ -624,7 +727,10 @@ fn target_colony_size(spec: &ProblemSpec, g_rel: usize) -> usize {
     }
 }
 
-pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, String> / {Console, Clock, FileRead, FileWrite, Notify} {
+pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, String> / {Console, Clock, FileRead, FileWrite, FileChange, Notify} {
+    let run_start_epoch = now() / 1000000000;
+    let save_log = not(cfg.log_dir.is_empty());
+    let mut file_log = if(save_log) { String::with_capacity(16384) } else { String::new() };
     let n_cpu = os_available_parallelism();
     let workers = if(n_cpu < 1i64) { 1usize } else if(n_cpu > 64i64) { 64usize } else { n_cpu as usize };
     let ni = spec.labels.len();
@@ -639,6 +745,13 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
         Err(e) => return(Err(e), @train_beagle)
     };
     let fit_name = if(spec.use_corr_fit) { "CorrelationFitFunc" } else { "StdFitFunc" };
+    when(save_log) {
+        file_log.push_str(str_cat((
+            "Glorious BEAGLE v4: Running ", spec.name.as_str(), "-", fit_name,
+            " on ", workers, " CPU(s) & ", gpu.summary.as_str(),
+            " (seed=", cfg.seed as i64, ", started=", format_epoch_timestamp(run_start_epoch, " ").as_str(), ")\n"
+        )).as_str())
+    };
     let term = tui_enter(cfg.interactive and { not(cfg.quiet) });
     if(term.active) {
         print(ansi_init());
@@ -700,6 +813,7 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
     let t_train0 = monotonic();
     let mut paused_ns = 0i64;
     let mut last_log_ms = init_ms;
+    let mut last_file_log_ms = init_ms;
     let mut last_tui_ms = 0i64;
     let mut force_reset = false;
     let mut total_births = col.count;
@@ -792,13 +906,16 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
                 }
             };
 
-            // 4. Early-stop on exact 128/128 verification OR r=1 (`512,000,000 / 512,000,000`)
-            let check_now = best_sc >= max_gen_score - 500000i32
-                or { hof.len() > 0 and { hof[0].avg_score >= max_gen_score - 2000000i32 } and { (gen % 10) == 0 } };
+            // 4. Verification check (early-stops on exact 128/128 unless `cfg.no_early_stop` is set)
+            let check_now = (not(cfg.no_early_stop) and {
+                    best_sc >= max_gen_score - 500000i32
+                    or { hof.len() > 0 and { hof[0].avg_score >= max_gen_score - 2000000i32 } and { (gen % 10) == 0 } }
+                })
+                or { cfg.no_early_stop and { hof.len() > 0 } and { hof[0].avg_score >= max_gen_score - 2000000i32 } and { (gen % 50) == 0 } };
             when(check_now) {
                 let (ok1, vp1, mut full1) = try_verify_fresh(spec, &gcmds, gen_seed);
                 when(vp1 > best_val_pass) { best_val_pass = vp1; free_vec(&mut best_val_cmds); best_val_cmds = clone(&gcmds) };
-                if(ok1) {
+                if(ok1 and { not(cfg.no_early_stop) }) {
                     free_vec(&mut best_ever.cmds);
                     best_ever.verified = true;
                     best_ever.cmds = clone(&gcmds);
@@ -810,7 +927,7 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
                     when(scmds.len() > 0) {
                         let (ok_s, vp_s, mut full_s) = try_verify_fresh(spec, &scmds, int_wrapping_add(gen_seed, 313131u64));
                         when(vp_s > best_val_pass) { best_val_pass = vp_s; free_vec(&mut best_val_cmds); best_val_cmds = clone(&scmds) };
-                        if(ok_s) {
+                        if(ok_s and { not(cfg.no_early_stop) }) {
                             free_vec(&mut best_ever.cmds);
                             best_ever.verified = true;
                             best_ever.cmds = clone(&scmds);
@@ -824,7 +941,7 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
                         when(not(cmds_equal(&h0.cmds, &gcmds))) {
                             let (ok2, vp2, mut full2) = try_verify_fresh(spec, &h0.cmds, int_wrapping_add(gen_seed, 424242u64));
                             when(vp2 > best_val_pass) { best_val_pass = vp2; free_vec(&mut best_val_cmds); best_val_cmds = clone(&h0.cmds) };
-                            if(ok2) {
+                            if(ok2 and { not(cfg.no_early_stop) }) {
                                 free_vec(&mut best_ever.cmds);
                                 best_ever.verified = true;
                                 best_ever.cmds = clone(&h0.cmds);
@@ -1045,6 +1162,16 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
                 }
             };
 
+            when(save_log and { gen <= 3 or { done } or { elapsed_ms - last_file_log_ms >= 5000i64 } }) {
+                last_file_log_ms = elapsed_ms;
+                let cur_top_f = if(hof.len() > 0) { hof[0].avg_score as i64 } else { best_sc as i64 };
+                file_log.push_str(str_cat((
+                    ("[", format_duration_hms(elapsed_ms).as_str(), "] Gen ", gen, " (r", reset_count, "): GPU ", gpu_ms, "ms CPU ", cpu_ms, "ms | "),
+                    ("col ", col.count, ", births ", total_births, " | top=", cur_top_f, " ever=", best_ever.score as i64),
+                    ("/", max_gen_score as i64, " (len ", best_ever.cmds.len(), ", maxval=", best_val_pass, "/128)\n")
+                )).as_str())
+            };
+
             when(cfg.stop_after_births > 0 and { total_births > cfg.stop_after_births }) { done = true };
             when(cfg.stop_after_sec > 0 and { elapsed_ms >= (cfg.stop_after_sec as i64) * 1000i64 }) { done = true };
             gen = gen + 1
@@ -1085,14 +1212,36 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
     let tot_ms = (monotonic() - t_init0) / 1000000;
     best_ever.time_ms = tot_ms;
     let status_tag = if(best_ever.verified) { "VERIFIED" } else { "NOT-VERIFIED" };
+    let inline_final = format_genome_inline(&final_cmds, &spec.labels);
+    let latex_final = format_genome_latex(&final_cmds, &spec.labels);
+    when(save_log) {
+        let _ = make_dir(cfg.log_dir.clone());
+        let (_, _, vrep) = validate_best_report(spec, &final_cmds, int_wrapping_add(cfg.seed, 9876543u64), fit_name);
+        file_log.push_str("\nFormula as LaTeX:\n");
+        file_log.push_str(latex_final.as_str());
+        file_log.push_str("\n\nModel Genome: ");
+        file_log.push_str(inline_final.as_str());
+        file_log.push_str("\n\n");
+        file_log.push_str(vrep.as_str());
+        file_log.push_str(str_cat((
+            ("Summary: ", v_pass, "/", v_tot, " passed [", status_tag, "] | "),
+            ("gens=", gen - 1, " births=", total_births, " resets=", reset_count, " | Total wall-clock: ", tot_ms, " ms\n")
+        )).as_str());
+        let ts_file = format_epoch_timestamp(run_start_epoch, "-");
+        let log_path = str_cat((
+            cfg.log_dir.as_str(), "/", spec.name.as_str(), "-", fit_name, "-",
+            ts_file.as_str(), "-s", cfg.seed as i64, "-", status_tag, ".txt"
+        ));
+        let _ = write_text(log_path.as_str(), file_log.as_str()); ()
+    };
     if(cfg.quiet) {
         on_log(str_cat((
             (spec.name.as_str(), "\t", status_tag, "\t", v_pass, "/", v_tot, "\t", tot_ms, " ms\t"),
-            ("gens=", gen - 1, "\tbirths=", total_births, "\tresets=", reset_count, "\tscore=", best_ever.score as i64, "\t", format_genome_latex(&final_cmds, &spec.labels).as_str())
+            ("gens=", gen - 1, "\tbirths=", total_births, "\tresets=", reset_count, "\tscore=", best_ever.score as i64, "\t", latex_final.as_str())
         )))
     } else {
-        on_log(str_cat(("Best genome: ", format_genome_inline(&final_cmds, &spec.labels).as_str())));
-        on_log(str_cat(("LaTeX: ", format_genome_latex(&final_cmds, &spec.labels).as_str())));
+        on_log(str_cat(("Best genome: ", inline_final.as_str())));
+        on_log(str_cat(("LaTeX: ", latex_final.as_str())));
         on_log(str_cat((
             ("Validation (0.1% tol): ", v_pass, "/", v_tot, " passed [", status_tag, "] | "),
             ("gens=", gen - 1, " births=", total_births, " resets=", reset_count, " | Total wall-clock: ", tot_ms, " ms")

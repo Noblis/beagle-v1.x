@@ -1,0 +1,385 @@
+// Pure-Glorious Feynman 100 Full Suite Runner (`feynman100`):
+//   - Faithful port of Noblis `Beagle/Utils/RunFullFeynman100Suite/Program.cs`
+//   - Reuses the exact shared Glorious v4 engine (`vm`, `genome`, `gpu`, `problems`, `tui`, `engine`)
+//   - Defaults to ALL available CUDA GPUs (`Gpu=all`) and C#-faithful stop/verify semantics (`NoEarlyStop`)
+//   - 4-tier difficulty ladder: Easy (1m) -> Medium (4m) -> Hard (10m) -> VeryHard (30m)
+//       * Easy & Medium: require `ceil(Runs/2)` consecutive passes (5/5); first failure upgrades & resets
+//       * Hard: up to `Runs` (10) trials; stops early at 5 solves (Typical) or once >=1 solve & 5 unreachable (Best);
+//         upgrades to VeryHard only on 0/10
+//       * VeryHard: up to `Runs` (10) trials; same Typical/Best short-circuits, else `<--- NOT SOLVED!`
+//   - Writes per-run `AppOutput/<Eq>-<FitFunc>-<ts>-{VERIFIED,NOT-VERIFIED}.txt` (with 128-pt table + LaTeX),
+//     live-updates `AppOutput/results.txt` after every run, and archives to `FeynmanAppOutput_<ts>/` on completion.
+//
+// Usage:
+//   feynman100 [Eq=1..100|1,44,90] [Runs=10] [Gpu=all|0,1]
+//              [EasyMin=1] [MediumMin=4] [HardMin=10] [VeryHardMin=30]
+//              [EasySec=N] [MediumSec=N] [HardSec=N] [VeryHardSec=N]
+//              [Medium=...] [Hard=...] [VeryHard=...]
+//              [EarlyStop] [NoEarlyStop] [NoEscMenu] [Tui] [StdFit]
+//              [ColonySize=N] [ResetAfterBirths=N] [Seed=N]
+
+pub mod vm;
+pub mod genome;
+pub mod gpu;
+pub mod problems;
+pub mod tui;
+pub mod engine;
+
+use std::vec::{Vec};
+use std::host::{
+    run_host, println, eprintln, args, exit, now, monotonic,
+    make_dir, list_dir, remove_file, rename_path, write_text,
+    Console, Clock, FileRead, FileWrite, FileList, FileChange, FileRename
+};
+use problems::{make_problem};
+use engine::{
+    RunConfig, Notify, on_log, train_beagle,
+    format_epoch_timestamp, format_duration_hms
+};
+
+const TIER_NONE: usize = 0;
+const TIER_EASY: usize = 1;
+const TIER_MEDIUM: usize = 2;
+const TIER_HARD: usize = 3;
+const TIER_VERY_HARD: usize = 4;
+
+fn tier_name(t: usize) -> &'static str {
+    if(t == TIER_EASY) { "Easy" }
+    else if(t == TIER_MEDIUM) { "Medium" }
+    else if(t == TIER_HARD) { "Hard" }
+    else if(t == TIER_VERY_HARD) { "VeryHard" }
+    else { "None" }
+}
+
+fn ascii_lower(s: &str) -> String {
+    let bs = s.as_bytes();
+    let mut out = String::with_capacity(bs.len());
+    for_n(bs.len()) { i =>
+        let c = int(bs[i]);
+        let lo = if(c >= 65 and { c <= 90 }) { c + 32 } else { c };
+        out.push(char(lo) else { '?' })
+    };
+    out
+}
+
+fn parse_usize_clean(s: &str, fallback: usize) -> usize {
+    let (bs, mut acc, mut any) = (s.as_bytes(), 0usize, false);
+    for_n(bs.len()) { i =>
+        let c = int(bs[i]);
+        if(c >= 48 and { c <= 57 }) { acc = acc * 10 + ((c - 48) as usize); any = true }
+        else when(c != 95) { return(fallback, @parse_usize_clean) }
+    };
+    if(any) { acc } else { fallback }
+}
+
+fn parse_gpu_list(s: &str) -> Vec<i32> {
+    let lo = ascii_lower(s);
+    if(lo.as_str() == "all" or { lo.as_str() == "*" }) {
+        Vec::from_array([-1i32])
+    } else {
+        let mut out: Vec<i32> = Vec::new();
+        let bs = s.as_bytes();
+        let (mut acc, mut any) = (0i32, false);
+        for_n(bs.len() + 1) { i =>
+            let is_sep = i == bs.len() or { int(bs[i]) == 44 };
+            if(is_sep) {
+                when(any) { Vec::push(&mut out, acc); acc = 0i32; any = false }
+            } else {
+                let c = int(bs[i]);
+                when(c >= 48 and { c <= 57 }) { acc = acc * 10i32 + ((c - 48) as i32); any = true }
+            }
+        };
+        if(out.len() == 0) { Vec::from_array([-1i32]) } else { out }
+    }
+}
+
+// Parse comma-separated numbers and inclusive ranges `a..b` or `a-b` (e.g. `1..10,44,90`).
+fn parse_eq_list(s: &str) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let bs = s.as_bytes();
+    let mut start = 0usize;
+    for_n(bs.len() + 1) { i =>
+        let is_sep = i == bs.len() or { int(bs[i]) == 44 };
+        when(is_sep) {
+            when(i > start) {
+                let tok = s.slice(start, i);
+                match(tok.find("..")) {
+                    Some(k) =>
+                        let a = parse_usize_clean(tok.slice(0, k), 0);
+                        let b = parse_usize_clean(tok.slice(k + 2, tok.len()), 0);
+                        when(a >= 1 and { b >= a } and { b <= 100 }) {
+                            let mut x = a;
+                            while({ x <= b }) {
+                                when(not(out.contains(&x))) { Vec::push(&mut out, x) };
+                                x = x + 1
+                            }
+                        },
+                    None =>
+                        let v = parse_usize_clean(tok, 0);
+                        when(v >= 1 and { v <= 100 } and { not(out.contains(&v)) }) { Vec::push(&mut out, v) }
+                }
+            };
+            start = i + 1
+        }
+    };
+    out
+}
+
+fn prepare_app_output(dir: &str) / {FileList, FileChange} {
+    match(list_dir(String::from(dir))) {
+        Ok(names) =>
+            for_n(names.len()) { i =>
+                let p = str_cat((dir, "/", names[i].as_str()));
+                let _ = remove_file(p); ()
+            },
+        Err(_) => ()
+    };
+    let _ = make_dir(String::from(dir)); ()
+}
+
+fn generate_and_display_results(
+    out_dir: &str,
+    problems: &Vec<usize>,
+    validated: &Vec<usize>,
+    ran: &Vec<usize>,
+    ran_as: &Vec<usize>,
+    typical_need: usize,
+    start_epoch: i64,
+    start_mono: i64
+) / {Console, Clock, FileWrite} {
+    let cur_epoch = now() / 1000000000;
+    let took_ms = (monotonic() - start_mono) / 1000000;
+    let mut sb = String::with_capacity(4096);
+    let (mut eq_ran, mut typical_solved, mut best_solved) = (0usize, 0usize, 0usize);
+    for_n(problems.len()) { pi =>
+        let eq = problems[pi];
+        let idx = eq - 1;
+        let v = validated[idx];
+        let r = ran[idx];
+        let t = ran_as[idx];
+        when(r > 0) { eq_ran = eq_ran + 1 };
+        when(v >= typical_need) { typical_solved = typical_solved + 1 };
+        when(v > 0) { best_solved = best_solved + 1 };
+        if(t != TIER_NONE) {
+            sb.push_str(str_cat(("Equation ", eq, ": ", v, "/", r, " - as ", tier_name(t), " problem")).as_str());
+            if(v == 0) { sb.push_str(" <--- NOT SOLVED!\n") } else { sb.push_str("\n") }
+        } else {
+            sb.push_str(str_cat(("Equation ", eq, ": ", v, "/", r, "\n")).as_str())
+        }
+    };
+    sb.push_str("----------------------\n");
+    sb.push_str(str_cat(("Typical Solved: ", typical_solved, "/", eq_ran, "\n")).as_str());
+    sb.push_str(str_cat(("Best Solved: ", best_solved, "/", eq_ran, "\n\n")).as_str());
+    sb.push_str(str_cat(("Started: ", format_epoch_timestamp(start_epoch, " ").as_str(), "\n")).as_str());
+    sb.push_str(str_cat(("Completed: ", format_epoch_timestamp(cur_epoch, " ").as_str(), "\n")).as_str());
+    sb.push_str(str_cat(("Took: ", format_duration_hms(took_ms).as_str(), "\n")).as_str());
+
+    println(str_cat(("\x1b[36m", sb.as_str(), "\x1b[0m")).as_str());
+    let _ = write_text(str_cat((out_dir, "/results.txt")).as_str(), sb.as_str()); ()
+}
+
+fn tier_stop_sec(tier: usize, easy_s: usize, med_s: usize, hard_s: usize, vhard_s: usize) -> usize {
+    if(tier == TIER_EASY) { easy_s }
+    else if(tier == TIER_MEDIUM) { med_s }
+    else if(tier == TIER_HARD) { hard_s }
+    else { vhard_s }
+}
+
+fn main() {
+    run_host({
+        let a = match(args()) { Ok(v) => v, Err(_) => Vec::new() };
+        let mut eq_list: Vec<usize> = Vec::new();
+        let mut med_list: Vec<usize> = Vec::new();
+        let mut hard_list: Vec<usize> = Vec::new();
+        let mut vhard_list: Vec<usize> = Vec::new();
+        let mut gpus: Vec<i32> = Vec::from_array([-1i32]); // default: all available CUDA GPUs
+        let (mut runs_per_eq, mut colony_override, mut reset_births) = (10usize, 0usize, 600000000usize);
+        let (mut easy_sec, mut med_sec, mut hard_sec, mut vhard_sec) = (60usize, 240usize, 600usize, 1800usize);
+        let (mut use_corr, mut no_early_stop, mut no_esc_menu, mut force_tui) = (true, true, false, false);
+        let mut base_seed = 0u64;
+        let mut out_dir = String::from("AppOutput");
+
+        for_range(1, a.len()) { i =>
+            let raw = a[i].as_str();
+            let lo_s = ascii_lower(raw);
+            let s = lo_s.as_str();
+            if(s == "noescmenu" or { s == "--no-tui" } or { s == "notui" }) { no_esc_menu = true }
+            else if(s == "tui" or { s == "--tui" }) { force_tui = true }
+            else if(s == "earlystop" or { s == "--early-stop" }) { no_early_stop = false }
+            else if(s == "noearlystop" or { s == "--no-early-stop" }) { no_early_stop = true }
+            else if(s == "stdfit") { use_corr = false }
+            else if(s.starts_with("eq=")) { eq_list = parse_eq_list(raw.slice(3, raw.len())) }
+            else if(s.starts_with("eqs=")) { eq_list = parse_eq_list(raw.slice(4, raw.len())) }
+            else if(s.starts_with("medium=")) { med_list = parse_eq_list(raw.slice(7, raw.len())) }
+            else if(s.starts_with("hard=")) { hard_list = parse_eq_list(raw.slice(5, raw.len())) }
+            else if(s.starts_with("veryhard=")) { vhard_list = parse_eq_list(raw.slice(9, raw.len())) }
+            else if(s.starts_with("runs=")) { runs_per_eq = parse_usize_clean(raw.slice(5, raw.len()), 10) }
+            else if(s.starts_with("easymin=")) { easy_sec = parse_usize_clean(raw.slice(8, raw.len()), 1) * 60 }
+            else if(s.starts_with("mediummin=")) { med_sec = parse_usize_clean(raw.slice(10, raw.len()), 4) * 60 }
+            else if(s.starts_with("hardmin=")) { hard_sec = parse_usize_clean(raw.slice(8, raw.len()), 10) * 60 }
+            else if(s.starts_with("veryhardmin=")) { vhard_sec = parse_usize_clean(raw.slice(12, raw.len()), 30) * 60 }
+            else if(s.starts_with("easysec=")) { easy_sec = parse_usize_clean(raw.slice(8, raw.len()), 60) }
+            else if(s.starts_with("mediumsec=")) { med_sec = parse_usize_clean(raw.slice(10, raw.len()), 240) }
+            else if(s.starts_with("hardsec=")) { hard_sec = parse_usize_clean(raw.slice(8, raw.len()), 600) }
+            else if(s.starts_with("veryhardsec=")) { vhard_sec = parse_usize_clean(raw.slice(12, raw.len()), 1800) }
+            else if(s.starts_with("colonysize=")) { colony_override = parse_usize_clean(raw.slice(11, raw.len()), 0) }
+            else if(s.starts_with("resetafterbirths=")) { reset_births = parse_usize_clean(raw.slice(17, raw.len()), 600000000) }
+            else if(s.starts_with("gpu=")) { gpus = parse_gpu_list(raw.slice(4, raw.len())) }
+            else if(s.starts_with("gpus=")) { gpus = parse_gpu_list(raw.slice(5, raw.len())) }
+            else if(s.starts_with("--gpu=")) { gpus = parse_gpu_list(raw.slice(6, raw.len())) }
+            else if(s.starts_with("--gpus=")) { gpus = parse_gpu_list(raw.slice(7, raw.len())) }
+            else if(s.starts_with("outdir=")) { out_dir = String::from(raw.slice(7, raw.len())) }
+            else when(s.starts_with("seed=")) { base_seed = parse_usize_clean(raw.slice(5, raw.len()), 0) as u64 }
+        };
+
+        when(eq_list.len() == 0) {
+            let mut e = 1usize;
+            while({ e <= 100 }) { Vec::push(&mut eq_list, e); e = e + 1 }
+        };
+        when(runs_per_eq == 0) { runs_per_eq = 1 };
+        let typical_need = (runs_per_eq + 1) / 2; // ceil(NumberOfRunsPerEq / 2)
+
+        let start_epoch = now() / 1000000000;
+        let start_mono = monotonic();
+        when(base_seed == 0u64) { base_seed = (start_epoch as u64) };
+
+        prepare_app_output(out_dir.as_str());
+
+        let mut validated = Vec::filled(100, 0usize);
+        let mut ran = Vec::filled(100, 0usize);
+        let mut ran_as = Vec::filled(100, TIER_NONE);
+        let interactive = force_tui or { not(no_esc_menu) };
+
+        println(str_cat((
+            ("\x1b[1;36mGlorious BEAGLE v4 — Full Feynman 100 Suite\x1b[0m (", eq_list.len(), " eqs, ", runs_per_eq, " max runs/eq, Typical=", typical_need),
+            (", Easy=", easy_sec, "s / Medium=", med_sec, "s / Hard=", hard_sec, "s / VeryHard=", vhard_sec, "s"),
+            (if(no_early_stop) { ", stop=full-clock)" } else { ", stop=early-on-verified)" })
+        )).as_str());
+
+        let mut trial_seq = 0u64;
+        for_n(eq_list.len()) { pi =>
+            let eq = eq_list[pi];
+            let idx = eq - 1;
+            let mut running_as = if(vhard_list.contains(&eq)) { TIER_VERY_HARD }
+                else if(hard_list.contains(&eq)) { TIER_HARD }
+                else if(med_list.contains(&eq)) { TIER_MEDIUM }
+                else { TIER_EASY };
+
+            let mut run_i = 1usize;
+            let mut eq_done = false;
+            while({ not(eq_done) and { run_i <= runs_per_eq } }) {
+                let stop_s = tier_stop_sec(running_as, easy_sec, med_sec, hard_sec, vhard_sec);
+                trial_seq = trial_seq + 1u64;
+                let trial_seed = int_and(
+                    int_wrapping_add(
+                        base_seed,
+                        int_wrapping_mul(trial_seq, 6364136223846793005u64)
+                    ),
+                    9223372036854775807u64
+                );
+                let run_seed = if(trial_seed == 0u64) { 1337u64 } else { trial_seed };
+
+                println(str_cat((
+                    "\n\x1b[32mbeagle RunFeynman=", eq, " StopAfterSec=", stop_s,
+                    " [", tier_name(running_as), " run ", run_i, "/", runs_per_eq, ", seed=", run_seed as i64, "]\x1b[0m\n"
+                )).as_str());
+
+                let spec = make_problem(eq, colony_override, use_corr);
+                let cfg = RunConfig {
+                    stop_after_births: 0,
+                    stop_after_sec: stop_s,
+                    max_generations: 1000000,
+                    reset_after_births: reset_births,
+                    log_every_sec: 15,
+                    seed: run_seed,
+                    gpus: clone(&gpus),
+                    interactive: interactive,
+                    quiet: false,
+                    no_early_stop: no_early_stop,
+                    log_dir: clone(&out_dir)
+                };
+                let res = handle { train_beagle(&spec, &cfg) }() {
+                    r => r,
+                    on_log(msg) => println(msg.as_str())
+                };
+
+                match(res) {
+                    Err(e) =>
+                        eprintln(str_cat(("Beagle error while executing equation ", eq, ": ", e.as_str(), ". Retrying...")).as_str()),
+                    Ok(best) =>
+                        ran[idx] = ran[idx] + 1;
+                        if(best.verified) {
+                            ran_as[idx] = running_as;
+                            validated[idx] = validated[idx] + 1;
+                            if(validated[idx] >= typical_need) {
+                                generate_and_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono);
+                                println(str_cat(("Typical is achieved (", validated[idx], "/", ran[idx], "), skipping the remaining runs...")).as_str());
+                                eq_done = true
+                            } else if((running_as == TIER_HARD or { running_as == TIER_VERY_HARD })
+                                and { validated[idx] > 0 }
+                                and { (runs_per_eq - ran[idx]) < (typical_need - validated[idx]) }) {
+                                ran_as[idx] = running_as;
+                                generate_and_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono);
+                                println(str_cat(("Best is achieved, typical out of reach (", validated[idx], "/", ran[idx], "), skipping the remaining runs...")).as_str());
+                                eq_done = true
+                            } else {
+                                generate_and_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono);
+                                run_i = run_i + 1
+                            }
+                        } else {
+                            // Unsolved (`exitCode == 1` in C#)
+                            if(running_as == TIER_EASY) {
+                                running_as = TIER_MEDIUM;
+                                ran[idx] = 0; validated[idx] = 0;
+                                ran_as[idx] = running_as;
+                                generate_and_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono);
+                                run_i = 1
+                            } else if(running_as == TIER_MEDIUM) {
+                                running_as = TIER_HARD;
+                                ran[idx] = 0; validated[idx] = 0;
+                                ran_as[idx] = running_as;
+                                generate_and_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono);
+                                run_i = 1
+                            } else if(running_as == TIER_HARD) {
+                                if(validated[idx] > 0 and { (runs_per_eq - ran[idx]) < (typical_need - validated[idx]) }) {
+                                    ran_as[idx] = running_as;
+                                    generate_and_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono);
+                                    println(str_cat(("Best is achieved, typical out of reach (", validated[idx], "/", ran[idx], "), skipping the remaining runs...")).as_str());
+                                    eq_done = true
+                                } else if(run_i == runs_per_eq) {
+                                    running_as = TIER_VERY_HARD;
+                                    ran[idx] = 0; validated[idx] = 0;
+                                    ran_as[idx] = running_as;
+                                    generate_and_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono);
+                                    run_i = 1
+                                } else {
+                                    ran_as[idx] = running_as;
+                                    generate_and_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono);
+                                    run_i = run_i + 1
+                                }
+                            } else {
+                                // VeryHard
+                                if(validated[idx] > 0 and { (runs_per_eq - ran[idx]) < (typical_need - validated[idx]) }) {
+                                    ran_as[idx] = running_as;
+                                    generate_and_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono);
+                                    println(str_cat(("Best is achieved, typical out of reach (", validated[idx], "/", ran[idx], "), skipping the remaining runs...")).as_str());
+                                    eq_done = true
+                                } else {
+                                    ran_as[idx] = running_as;
+                                    generate_and_display_results(out_dir.as_str(), &eq_list, &validated, &ran, &ran_as, typical_need, start_epoch, start_mono);
+                                    run_i = run_i + 1
+                                }
+                            }
+                        }
+                }
+            }
+        };
+
+        let archive_dir = str_cat(("FeynmanAppOutput_", format_epoch_timestamp(start_epoch, "-").as_str()));
+        match(rename_path(clone(&out_dir), clone(&archive_dir))) {
+            Ok(_) => println(str_cat(("Archived suite results to ", archive_dir.as_str(), "/")).as_str()),
+            Err(e) => eprintln(str_cat(("Warning: could not rename ", out_dir.as_str(), " to ", archive_dir.as_str(), " (errno ", e.code as i64, ")")).as_str())
+        };
+        exit(0i32)
+    })
+}

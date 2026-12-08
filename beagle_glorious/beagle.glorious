@@ -119,8 +119,9 @@ fn main() {
         let a = match(args()) { Ok(v) => v, Err(_) => Vec::new() };
         let (mut problem_id, mut colony_override, mut stop_births, mut stop_sec, mut max_gen) = (1usize, 0usize, 0usize, 0usize, 1000000usize);
         let (mut reset_births, mut log_every_sec) = (600000000usize, 0usize);
-        let (mut use_corr, mut test_only, mut quiet, mut no_esc_menu, mut force_tui, mut seed) = (true, false, false, false, false, 1337u64);
-        let mut gpus: Vec<i32> = Vec::from_array([0i32]);
+        let (mut use_corr, mut test_only, mut quiet, mut no_esc_menu, mut force_tui, mut no_early_stop, mut seed) = (true, false, false, false, false, false, 1337u64);
+        let mut log_dir = String::new();
+        let mut gpus: Vec<i32> = Vec::from_array([-1i32]); // default: use all available CUDA GPUs
         for_range(1, a.len()) { i =>
             let raw = a[i].as_str();
             let lo_s = ascii_lower(raw);
@@ -129,6 +130,10 @@ fn main() {
             else if(s == "quiet" or { s == "--quiet" }) { quiet = true }
             else if(s == "noescmenu" or { s == "--no-tui" } or { s == "notui" }) { no_esc_menu = true }
             else if(s == "tui" or { s == "--tui" }) { force_tui = true }
+            else if(s == "noearlystop" or { s == "--no-early-stop" }) { no_early_stop = true }
+            else if(s == "savelog" or { s == "--save-log" }) { log_dir = String::from("AppOutput") }
+            else if(s.starts_with("logdir=")) { log_dir = String::from(raw.slice(7, raw.len())) }
+            else if(s.starts_with("--log-dir=")) { log_dir = String::from(raw.slice(10, raw.len())) }
             else if(s == "stdfit") { use_corr = false }
             else if(s == "quadratic") { problem_id = 101 }
             else if(s == "circle") { problem_id = 102 }
@@ -158,7 +163,7 @@ fn main() {
             let cfg = RunConfig {
                 stop_after_births: stop_births, stop_after_sec: stop_sec, max_generations: max_gen,
                 reset_after_births: reset_births, log_every_sec: log_every_sec, seed: seed, gpus: gpus,
-                interactive: interactive, quiet: quiet
+                interactive: interactive, quiet: quiet, no_early_stop: no_early_stop, log_dir: log_dir
             };
             let res = handle { train_beagle(&spec, &cfg) }() {
                 r => r,
