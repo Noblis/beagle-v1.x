@@ -23,7 +23,7 @@ A ground-up, idiomatic pure-Glorious rewrite of Noblis's [BEAGLE](https://github
 - **All 100 AI Feynman Equations (`StopAfterSec=45`, 1 pass each):** **`85 / 100 VERIFIED`** (`128/128` at 0.1% tol) in 38m 11s (median `14.8s`, see [feynman100_glorious.tsv](feynman100_glorious.tsv)). On `Eq1`–`Eq61` head-to-head under the same ~45s cap: **Glorious `50/61 (82.0%)`** vs **C# + ILGPU `27/61 (44.3%)`** (`23` Glorious-only, `0` C#-only).
 - **Hard 10-Minute Benchmark (`Eq44` Planck's Radiation Law & `Eq90` Fermi's Golden Rule, v4):**
   - **`Eq90`:** `VERIFIED 128/128` in **`4m 42.8s`** (`3,542` gens, `1.25B` births, score `511,999,999 / 512,000,000`).
-  - **`Eq44`:** `VERIFIED 128/128` in **`7m 11.5s`** (`4,241` gens, `1.55B` births, score `511,999,929 / 512,000,000`).
+  - **`Eq44`:** `VERIFIED 128/128` in **`4m 31.9s`** (`3,566` gens, `1.26B` births, score `511,999,984 / 512,000,000`) and **`7m 11.5s`** (`4,241` gens, `1.55B` births).
 
 ## Head-to-Head Benchmark (NVIDIA RTX 3080 `sm_86` + 24-Thread CPU)
 
@@ -41,17 +41,29 @@ Exact solo benchmark on **Feynman Eq1 (`exp(-Theta^2 / 2) / sqrt(2*pi)`)**, `Run
 | **128-pt Validation (0.1% tol)** | `128 / 128` | **`128 / 128`** | **`128 / 128`** | 100% pass |
 
 ### Why Glorious Is Faster Than C# + ILGPU
-1. **Zero GC & Zero Per-Gen Repacking:** Organisms live directly in a flat Structure-of-Arrays `Colony { starts: Vec<i32>, cmds: Vec<u64>, scores: Vec<i32> }` with 8-byte GPU-ready commands, DMA-uploaded straight to pre-allocated reusable VRAM buffers.
-2. **Zero-`.local` 2-Tier GPU Register VM:** >99% of GP scripts run entirely in an 8-deep hardware register stack (`s0..s7`) + 4-slot register clipboard (`c0..c3`) with cooperative shared-memory bytecode caching (`#[launch_bounds(512, 2)] #[smem(2048)] #[fast_math]`); rare deeper scripts fall back uniformly to an `#[inline(never)]` `.local` device helper.
-3. **Fused Warp-Shuffle Reductions:** Packed `(both_valid, both_invalid)` + `(sum_out, sum_tgt)` 3-way reductions cut shared-memory traffic and barrier synchronization in half, with overflow-safe `r = (sxy / sqrt(sxx)) / sqrt(syy)`.
-4. **O(1) Pareto Layer Lookup & O(L) Peephole Simplifier:** Replaces O(200) per-organism microcosm scans and O(L²) peephole restarts with flat tables and linear backstepping.
+
+#### 1. Engine & Data-Layout Architecture (BEAGLE v4)
+1. **Zero GC & Zero Per-Gen Repacking:** Organisms live directly in a flat Structure-of-Arrays `Colony { starts: Vec<i32>, cmds: Vec<u64>, scores: Vec<i32> }` with 8-byte GPU-ready commands, DMA-uploaded straight to pre-allocated reusable VRAM buffers and recycled across generations via ping-pong arenas (0.0 MB/gen leak over 10,000+ generations).
+2. **Zero-`.local` 2-Tier GPU Register VM:** >99% of GP scripts (including deep `len 76–100` organisms) run entirely in an 8-deep hardware register stack (`s0..s7`) + 8-slot packed register clipboard (`c0_k..c7_k` / `c0_v..c7_v`) with cooperative shared-memory bytecode caching (`__glo_smem`); rare deeper scripts fall back uniformly to an `#[inline(never)]` `.local` device helper.
+3. **Zero-Saturation Fused Warp-Shuffle Correlation:** Packed `(both_valid, both_invalid)` + `(sum_out, sum_tgt)` warp-shuffle reductions halve shared-memory traffic and barrier syncs, followed by an orthogonal-residual Phase 3 pass ($u = 1 - r^2 = \sum(dy_i - \frac{s_{xy}}{s_{xx}} dx_i)^2 / s_{yy}$ via hardware `fma.rn.f32`) that preserves single-integer resolution down to $1 - r^2 \sim 10^{-10}$ at full FP32 speed.
+4. **O(1) Pareto Layer Lookup & O(L) Constant-Folding Simplifier:** Replaces O(200) per-organism microcosm scans and O(L²) peephole restarts with flat tables, linear backstepping, and birth-time constant folding.
+
+#### 2. Glorious Compiler & Zero-LLVM PTX Backend Optimizations
+Beyond data layout, the Glorious Stage 2 compiler itself generates tighter host and GPU machine code with **zero semantic change**:
+1. **Hardware Jump-Table Dispatch (`brx.idx` / `brx.idx.uni`):** The SSA optimizer automatically folds dense `if (op == 0) ... else if (op == 1) ...` opcode chains (like BEAGLE's 26-opcode VM loop) into `STerm::Switch`, and `stage2::cuda` emits PTX **`brx.idx`** (and warp-uniform **`brx.idx.uni`**) jump tables — replacing up to 26 sequential `setp` + `bra` checks with a **1-cycle O(1) indirect dispatch** (`967 ms → 870 ms`, `-10%` on 5M-organism Gen 1 = **4.61× faster than C# + ILGPU's `4.01 s`**).
+2. **SSA Bitcast Constant Folding & Native PTX Float Literals (`0f` / `0d`):** Bitcasts of integer constants to `f32`/`f64` fold in SSA into `ConstF32`/`ConstF64`, enabling hardware FMA fusion (`fadd`/`fsub` + `fmul` → `fma.rn.f32`) and direct `0fXXXXXXXX` immediates inside `fma`, `add`, `mul`, `setp`, and `selp` (eliminating extra register moves and register pressure).
+3. **Direct GPU Addressing & Cache Hints:** Global index loads fuse 32-bit `ZExt` + shift + pointer add into single-instruction **`mad.wide.u32`**; constant shared/global offsets fold into `[__glo_smem+K]` / `[%rdPtr+K]`; read-only buffers (inferred automatically from `&T`/`Ptr<T>` or `#[readonly(...)]`) emit `.param .u64 .ptr .global` + **`ld.global.nc`**; and `#[inline(never)]` emits `.pragma "noinline";` so the cold `.local` fallback VM never bloats the hot kernel's register count.
+4. **Surgical Fast Math & Full-LTO Native CPU Codegen:** Type-level `std::num::{FastF32, FastF64}` and `.ftz` flush subnormals without touching strict IEEE-754 reductions; on the host CPU, `GLORIOUS_LTO=full GLORIOUS_OPT=3 GLORIOUS_CPU=native` runs monolithic whole-program LLVM LTO (`-flto=full -Wl,--lto-O3 -march=native`) unlocking AVX2, hardware FMA, BMI2, and automatic `&T`/`&mut T` `noalias readonly` vectorization.
 
 ## Building & Running
 
 From the Glorious compiler repository root:
 
 ```sh
-# Release ThinLTO + native CUDA PTX build (~0.88s cold)
+# Maximum-speed Release build (Full LTO + -O3 + -march=native + native CUDA PTX)
+GLORIOUS_LTO=full GLORIOUS_OPT=3 GLORIOUS_CPU=native glorious2 native /path/to/beagle-glorious/beagle_glorious/beagle.glorious -o beagle-glo
+
+# Fast Release ThinLTO + native CUDA PTX build (~0.88s cold)
 GLORIOUS_LTO=1 glorious2 native /path/to/beagle-glorious/beagle_glorious/beagle.glorious -o beagle-glo
 
 # Or zero-LLVM direct x86-64 + native CUDA PTX build (~0.45s cold)

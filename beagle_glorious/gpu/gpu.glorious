@@ -374,6 +374,8 @@ fn block_reduce_sum_u32(v: u32, lane: u32, wid: u32, nwarps: u32, smem_off: u32)
 #[launch_bounds(512, 2)]
 #[smem(2048)]
 #[fast_math]
+#[uniform]
+#[readonly(0, 1, 2, 3)]
 pub fn beagle_eval_corr(
     starts_ptr: u64,
     cmds_ptr: u64,
@@ -522,6 +524,8 @@ pub fn beagle_eval_corr(
 #[launch_bounds(512, 2)]
 #[smem(2048)]
 #[fast_math]
+#[uniform]
+#[readonly(0, 1, 2, 3)]
 pub fn beagle_eval_std(
     starts_ptr: u64,
     cmds_ptr: u64,
