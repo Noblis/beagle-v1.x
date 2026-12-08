@@ -99,8 +99,9 @@ pub fn tui_read_line() -> String {
 
 // ---------------------------------------------------------------- ANSI Formatting Helpers
 
-pub fn ansi_init() -> &'static str { "\x1b[?25l\x1b[2J\x1b[H" }
-pub fn ansi_show_cursor() -> &'static str { "\x1b[0m\x1b[?25h" }
+pub fn ansi_init() -> &'static str { "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H" }
+pub fn ansi_exit() -> &'static str { "\x1b[0m\x1b[?25h\x1b[?1049l" }
+pub fn ansi_show_cursor() -> &'static str { "\x1b[0m\x1b[?25h\x1b[2J\x1b[H" }
 pub fn ansi_hide_cursor() -> &'static str { "\x1b[?25l\x1b[2J\x1b[H" }
 
 fn fmt_commas(n: usize) -> String {

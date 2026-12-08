@@ -22,7 +22,7 @@ use crate::gpu::{GpuPool, open_gpu_pool, close_gpu_pool, score_colony_gpus};
 use crate::problems::{ProblemSpec, sample_experiments};
 use crate::tui::{
     TermGuard, tui_enter, tui_pause_raw, tui_resume_raw, tui_leave, tui_poll_key, tui_read_line,
-    ansi_init, ansi_show_cursor, ansi_hide_cursor, render_dashboard, save_colony_bin, load_colony_bin
+    ansi_init, ansi_exit, ansi_show_cursor, ansi_hide_cursor, render_dashboard, save_colony_bin, load_colony_bin
 };
 
 const MICROCOSM_SIZE: usize = 100;
@@ -642,7 +642,13 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
     let term = tui_enter(cfg.interactive and { not(cfg.quiet) });
     if(term.active) {
         print(ansi_init());
-        println(str_cat(("\x1b[1;36mGlorious BEAGLE v4\x1b[0m: Initializing ", spec.initial_colony_size, " organisms for ", spec.name.as_str(), "-", fit_name, " on ", workers, " CPU(s) & ", gpu.summary.as_str(), " (seed=", cfg.seed as i64, ")...")).as_str())
+        let hof_init: Vec<String> = Vec::new();
+        let dash_init = render_dashboard(
+            spec.name.as_str(), fit_name, workers, gpu.summary.as_str(), cfg.seed,
+            0i64, 0, 0, 0i64, 0i64, 0, spec.initial_colony_size, 0,
+            0i32, 0i32, max_gen_score, 0, 0, 0, "(building initial colony on CPUs...)", "(initializing)", &hof_init
+        );
+        print(dash_init.as_str())
     } else when(not(cfg.quiet)) {
         on_log(str_cat(("Glorious BEAGLE v4: Running ", spec.name.as_str(), "-", fit_name, " on ", workers, " CPU(s) & ", gpu.summary.as_str(), " (seed=", cfg.seed as i64, ")")))
     };
@@ -1020,7 +1026,7 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
         free_vec(&mut targets)
     };
 
-    when(term.active) { print(ansi_show_cursor()); println("") };
+    when(term.active) { print(ansi_exit()) };
     tui_leave(term);
     free_colony(&mut col);
     free_colony(&mut next_col);
