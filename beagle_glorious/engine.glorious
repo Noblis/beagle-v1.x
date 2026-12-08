@@ -21,7 +21,7 @@ use crate::genome::{
 use crate::gpu::{GpuPool, open_gpu_pool, close_gpu_pool, score_colony_gpus};
 use crate::problems::{ProblemSpec, sample_experiments};
 use crate::tui::{
-    TermGuard, tui_enter, tui_pause_raw, tui_resume_raw, tui_leave, tui_poll_key, tui_read_line,
+    TermGuard, tui_enter, tui_pause_raw, tui_resume_raw, tui_leave, tui_drain_input, tui_poll_key, tui_read_line,
     ansi_init, ansi_exit, ansi_show_cursor, ansi_hide_cursor, render_dashboard, save_colony_bin, load_colony_bin
 };
 
@@ -798,7 +798,25 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
             );
             print(dash_w.as_str());
             let k = tui_poll_key(&term);
-            when(k == 113i32 or { k == 81i32 }) { aborted_init = true }
+            if(k == 113i32 or { k == 81i32 }) {
+                aborted_init = true
+            } else when(k == 27i32 or { k == 112i32 } or { k == 80i32 }) {
+                tui_drain_input(&term);
+                tui_pause_raw(&term);
+                print(ansi_show_cursor());
+                println("\n\x1b[1;33mInitial colony build paused...\x1b[0m\n");
+                println("  [Q]uit run");
+                println("  Resu[M]e initialization");
+                print("Please choose: ");
+                let choice = tui_read_line();
+                let ch = choice.as_str();
+                if(ch == "q" or { ch == "Q" }) {
+                    aborted_init = true
+                } else {
+                    tui_resume_raw(&term);
+                    print(ansi_hide_cursor())
+                }
+            }
         };
         c
     } else {
@@ -1063,6 +1081,7 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
                     done = true
                 } else when(key == 27i32 or { key == 112i32 } or { key == 80i32 }) {
                     let t_pause0 = monotonic();
+                    tui_drain_input(&term);
                     tui_pause_raw(&term);
                     print(ansi_show_cursor());
                     println("\n\x1b[1;33mEvolution paused...\x1b[0m\n");

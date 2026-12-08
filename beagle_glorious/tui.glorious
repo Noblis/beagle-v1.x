@@ -45,6 +45,8 @@ pub fn tui_enter(enable: Bool) -> TermGuard {
             let mut raw = saved;
             // Clear ICANON (0x2) | ECHO (0x8) in c_lflag (offset 12 = index 3), keeping ISIG for Ctrl-C.
             raw[3] = int_and(raw[3], 4294967285u32);
+            // Linux x86-64: c_cc starts at byte 17; VTIME=5 (byte 22) and VMIN=6 (byte 23) live in raw[5] bytes 2..3.
+            raw[5] = int_or(int_and(raw[5], 65535u32), 16777216u32);
             let _ = unsafe { tcsetattr(0i32, 0i32, ptr_address(ptr_const(fixed_ptr(&raw)))) };
             TermGuard { active: true, saved: saved }
         }
@@ -62,6 +64,7 @@ pub fn tui_resume_raw(g: &TermGuard) {
     when(g.active) {
         let mut raw = g.saved;
         raw[3] = int_and(raw[3], 4294967285u32);
+        raw[5] = int_or(int_and(raw[5], 65535u32), 16777216u32);
         let _ = unsafe { tcsetattr(0i32, 0i32, ptr_address(ptr_const(fixed_ptr(&raw)))) }; ()
     }
 }
@@ -73,21 +76,104 @@ pub fn tui_leave(g: TermGuard) {
     }
 }
 
-// Non-blocking stdin key poll; returns byte value (e.g. 27 = bare ESC, 112 = 'p', 113 = 'q') or -1.
-// Ignores multi-byte terminal escape sequences (e.g. VS Code/xterm.js focus `\x1b[I`/`\x1b[O`, arrows).
-pub fn tui_poll_key(g: &TermGuard) -> i32 {
-    when(not(g.active)) { return(-1i32, @tui_poll_key) };
+fn stdin_has_data() -> Bool {
     // struct pollfd { fd: i32 = 0, events: i16 = POLLIN (1), revents: i16 = 0 }
     let mut pfd = [0i32, 1i32];
     let rc = unsafe { poll(ptr_address(ptr_const(fixed_ptr(&pfd))), 1u64, 0i32) };
     let revents = int_and(int_shr(pfd[1], 16i32), 65535i32);
-    if(rc <= 0i32 or { int_and(revents, 1i32) == 0i32 }) { -1i32 } else {
-        let mut buf = [0u8; 16];
-        let n = unsafe { read(0i32, ptr_address(ptr_const(fixed_ptr(&buf))), 16usize) };
-        if(n <= 0i64) { -1i32 }
-        else if(int(buf[0]) == 27 and { n > 1i64 }) { -1i32 }
-        else { int(buf[0]) as i32 }
+    rc > 0i32 and { int_and(revents, 1i32) != 0i32 }
+}
+
+// Drain any queued stdin bytes (e.g. repeated ESC taps or stray newlines before entering cooked menu).
+pub fn tui_drain_input(g: &TermGuard) {
+    when(g.active) {
+        let mut buf = [0u8; 64];
+        let mut rounds = 0usize;
+        while({ rounds < 16 and { stdin_has_data() } }) {
+            let n = unsafe { read(0i32, ptr_address(ptr_const(fixed_ptr(&buf))), 64usize) };
+            if(n <= 0i64) { rounds = 16 } else { rounds = rounds + 1 }
+        }
     }
+}
+
+// Check if a CSI sequence `buf[start..=end]` (where buf[start] == '[') encodes Escape
+// (Kitty keyboard protocol `\x1b[27u` / `\x1b[27;...u`, or xterm modifyOtherKeys `\x1b[27;...;27~`).
+fn is_csi_escape_key(buf: &[u8; 64], start: usize, end: usize) -> Bool {
+    let fin = int(buf[end]);
+    let has_27 = start + 2 < end and { int(buf[start + 1]) == 50 } and { int(buf[start + 2]) == 55 };
+    if(not(has_27)) { false }
+    else if(fin == 117) {
+        // '\x1b[27u' or '\x1b[27;...u'
+        start + 3 == end or { int(buf[start + 3]) == 59 }
+    } else if(fin == 126) {
+        // '\x1b[27;...;27~'
+        end >= start + 6 and { int(buf[end - 2]) == 50 } and { int(buf[end - 1]) == 55 } and { int(buf[end - 3]) == 59 }
+    } else { false }
+}
+
+// Non-blocking stdin key poll; drains pending input and returns 27 (ESC), 'p'/'P', or 'q'/'Q' (or -1).
+// Properly skips non-Escape CSI/SS3 sequences (focus `\x1b[I`/`\x1b[O`, arrows, mouse) WITHOUT dropping
+// bare ESC, double-tap ESC (`\x1b\x1b`), ESC after focus/arrow sequences, or CSI-u/modifyOtherKeys ESC.
+pub fn tui_poll_key(g: &TermGuard) -> i32 {
+    when(not(g.active)) { return(-1i32, @tui_poll_key) };
+    let mut found = -1i32;
+    let mut buf = [0u8; 64];
+    let mut rounds = 0usize;
+    while({ rounds < 8 and { stdin_has_data() } }) {
+        rounds = rounds + 1;
+        let n_raw = unsafe { read(0i32, ptr_address(ptr_const(fixed_ptr(&buf))), 64usize) };
+        if(n_raw <= 0i64) {
+            rounds = 8
+        } else {
+            let n = n_raw as usize;
+            let mut i = 0usize;
+            while({ i < n }) {
+                let b = int(buf[i]);
+                if(b == 27) {
+                    if(i + 1 >= n) {
+                        found = 27i32;
+                        i = i + 1
+                    } else {
+                        let b1 = int(buf[i + 1]);
+                        if(b1 == 27) {
+                            // Repeated ESC press (`\x1b\x1b`).
+                            found = 27i32;
+                            i = i + 2
+                        } else if(b1 == 91) {
+                            // CSI sequence `\x1b[...<final 0x40..0x7E>`: skip unless it encodes Escape.
+                            let mut j = i + 2;
+                            while({ j < n and { let c = int(buf[j]); c < 64 or { c > 126 } } }) {
+                                j = j + 1
+                            };
+                            if(j < n) {
+                                when(is_csi_escape_key(&buf, i + 1, j)) { found = 27i32 };
+                                i = j + 1
+                            } else {
+                                i = n
+                            }
+                        } else if(b1 == 79) {
+                            // SS3 sequence `\x1bO<ch>` (e.g. F1-F4 / application arrows): skip.
+                            i = if(i + 3 <= n) { i + 3 } else { n }
+                        } else {
+                            // ESC followed by a regular key (e.g. user pressed ESC then another key).
+                            found = 27i32;
+                            i = i + 1
+                        }
+                    }
+                } else {
+                    if(b == 113 or { b == 81 }) {
+                        // 'q' / 'Q'
+                        found = b as i32
+                    } else when(found < 0i32 and { b == 112 or { b == 80 } }) {
+                        // 'p' / 'P'
+                        found = b as i32
+                    };
+                    i = i + 1
+                }
+            }
+        }
+    };
+    found
 }
 
 // Read one trimmed line from stdin (blocking, used inside the cooked-mode pause menu).
