@@ -100,9 +100,8 @@ jobs:
           }
           EOF
           clang -shared -fPIC -Wl,-soname,libcuda.so.1 _cuda_stub/cuda_stub.c -o _cuda_stub/libcuda.so.1
-          ln -sf libcuda.so.1 _cuda_stub/libcuda.so
-          sudo cp _cuda_stub/libcuda.so.1 /usr/local/lib/libcuda.so.1
-          sudo ln -sf /usr/local/lib/libcuda.so.1 /usr/local/lib/libcuda.so
+          sudo cp _cuda_stub/libcuda.so.1 /usr/lib/x86_64-linux-gnu/libcuda.so.1
+          sudo ln -sf /usr/lib/x86_64-linux-gnu/libcuda.so.1 /usr/lib/x86_64-linux-gnu/libcuda.so
           sudo ldconfig
 
       - name: Build beagle & feynman100 (Full LTO + -O3 + embedded CUDA PTX)
