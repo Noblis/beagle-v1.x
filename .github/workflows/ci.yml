@@ -1,0 +1,134 @@
+# Glorious BEAGLE CI:
+#   - Bootstraps (and caches) the Glorious Stage 2 toolchain (`glorious2` + `glorious-build`)
+#     from `MalekiRe/glorious` with LLVM 22.
+#   - Builds BOTH `beagle` and `feynman100` (`[[bin]]`) with `glorious-build build --release`
+#     (Full LTO + -O3 + embedded CUDA PTX).
+#   - Verifies the CPU VM + exact Eq1/Eq44/Eq90 128/128 self-test (`beagle --test`).
+#   - Uploads `beagle` and `feynman100` Linux x86-64 binaries as workflow artifacts.
+name: BEAGLE CI
+
+on:
+  push:
+    branches: [glorious]
+  pull_request:
+    branches: [glorious]
+  workflow_dispatch:
+
+concurrency:
+  group: beagle-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  LLVM: '22'
+
+jobs:
+  build-and-test:
+    name: Build beagle + feynman100 (Full-LTO + PTX) & self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout beagle-glorious
+        uses: actions/checkout@v4
+
+      - name: Checkout Glorious compiler (MalekiRe/glorious)
+        uses: actions/checkout@v4
+        with:
+          repository: MalekiRe/glorious
+          ref: master
+          path: _glorious
+
+      - name: Install clang-${{ env.LLVM }} + lld-${{ env.LLVM }}
+        run: |
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-$LLVM main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -q
+          sudo apt-get install -yq "clang-$LLVM" "lld-$LLVM"
+          echo "/usr/lib/llvm-$LLVM/bin" >> "$GITHUB_PATH"
+
+      - name: Record Glorious compiler commit
+        id: glo
+        run: |
+          sha=$(git -C _glorious rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Glorious commit: $sha"
+
+      - name: Cache Glorious Stage 2 toolchain
+        id: cache-glo
+        uses: actions/cache@v4
+        with:
+          path: _glorious/build/bootstrap
+          key: glorious-toolchain-llvm${{ env.LLVM }}-${{ runner.os }}-${{ steps.glo.outputs.sha }}
+
+      - name: Bootstrap Glorious toolchain (on cache miss)
+        if: steps.cache-glo.outputs.cache-hit != 'true'
+        run: |
+          cd _glorious
+          sh bootstrap/bootstrap.sh build/bootstrap
+          export GLORIOUS="$PWD/build/bootstrap/glorious2"
+          export GLORIOUS_LIBRARY="$PWD/library"
+          export GLORIOUS_RT="$PWD/runtime/libglorious_rt.a"
+          "$GLORIOUS" native tools/build/build.glorious -o build/bootstrap/glorious-build --library library --stats
+          cp runtime/libglorious_rt.a build/bootstrap/libglorious_rt.a
+          ls -lh build/bootstrap/
+
+      - name: Create CUDA Driver API link stub (for headless CI linking against libcuda.so.1)
+        run: |
+          mkdir -p _cuda_stub
+          cat << 'EOF' > _cuda_stub/cuda_stub.c
+          int cuInit(unsigned int f) { (void)f; return 100; }
+          int cuDeviceGetCount(int *c) { if (c) *c = 0; return 100; }
+          int cuDeviceGet(int *d, int o) { (void)d; (void)o; return 100; }
+          int cuDeviceGetName(char *n, int l, int d) { (void)n; (void)l; (void)d; return 100; }
+          int cuCtxCreate_v2(void *p, unsigned int f, int d) { (void)p; (void)f; (void)d; return 100; }
+          int cuCtxSetCurrent(unsigned long long c) { (void)c; return 100; }
+          int cuCtxDestroy_v2(unsigned long long c) { (void)c; return 100; }
+          int cuCtxSynchronize(void) { return 100; }
+          int cuModuleLoadDataEx(void *m, const void *i, unsigned int n, void *o, void *v) { (void)m; (void)i; (void)n; (void)o; (void)v; return 100; }
+          int cuModuleUnload(unsigned long long m) { (void)m; return 100; }
+          int cuModuleGetFunction(void *f, unsigned long long m, const char *n) { (void)f; (void)m; (void)n; return 100; }
+          int cuMemAlloc_v2(void *d, unsigned long s) { (void)d; (void)s; return 100; }
+          int cuMemFree_v2(unsigned long long d) { (void)d; return 100; }
+          int cuMemcpyHtoD_v2(unsigned long long d, const void *s, unsigned long n) { (void)d; (void)s; (void)n; return 100; }
+          int cuMemcpyDtoH_v2(void *d, unsigned long long s, unsigned long n) { (void)d; (void)s; (void)n; return 100; }
+          int cuLaunchKernel(unsigned long long f, unsigned int gx, unsigned int gy, unsigned int gz,
+                             unsigned int bx, unsigned int by, unsigned int bz, unsigned int sm,
+                             unsigned long long st, void **kp, void **ex) {
+              (void)f;(void)gx;(void)gy;(void)gz;(void)bx;(void)by;(void)bz;(void)sm;(void)st;(void)kp;(void)ex; return 100;
+          }
+          EOF
+          clang -shared -fPIC -Wl,-soname,libcuda.so.1 _cuda_stub/cuda_stub.c -o _cuda_stub/libcuda.so.1
+          ln -sf libcuda.so.1 _cuda_stub/libcuda.so
+          sudo cp _cuda_stub/libcuda.so.1 /usr/local/lib/libcuda.so.1
+          sudo ln -sf /usr/local/lib/libcuda.so.1 /usr/local/lib/libcuda.so
+          sudo ldconfig
+
+      - name: Build beagle & feynman100 (Full LTO + -O3 + embedded CUDA PTX)
+        run: |
+          export GLORIOUS="$PWD/_glorious/build/bootstrap/glorious2"
+          export GLORIOUS_LIBRARY="$PWD/_glorious/library"
+          export GLORIOUS_RT="$PWD/_glorious/build/bootstrap/libglorious_rt.a"
+          export GLORIOUS_CPU="x86-64-v3"
+          "$PWD/_glorious/build/bootstrap/glorious-build" --manifest-path beagle_glorious build --release
+          ls -lh beagle_glorious/target/bin/
+          test -x beagle_glorious/target/bin/beagle
+          test -x beagle_glorious/target/bin/feynman100
+          readelf -d beagle_glorious/target/bin/beagle | grep -E 'NEEDED.*libcuda\.so\.1'
+          readelf -d beagle_glorious/target/bin/feynman100 | grep -E 'NEEDED.*libcuda\.so\.1'
+
+      - name: Run BEAGLE CPU VM & Feynman exact 128/128 self-test
+        run: |
+          out=$(./beagle_glorious/target/bin/beagle --test)
+          echo "$out"
+          printf '%s\n' "$out" | grep -q 'BEAGLE_VM_TEST_OK'
+
+      - name: Upload beagle & feynman100 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: beagle-glorious-linux-x86_64
+          path: |
+            beagle_glorious/target/bin/beagle
+            beagle_glorious/target/bin/feynman100
+          retention-days: 14
