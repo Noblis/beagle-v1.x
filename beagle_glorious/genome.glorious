@@ -175,6 +175,27 @@ pub fn merge_colonies_into(out: &mut Colony, mut chunks: Vec<Colony>) {
     free_vec(&mut chunks)
 }
 
+pub fn append_colonies_into(out: &mut Colony, mut chunks: Vec<Colony>) {
+    let (mut add_orgs, mut add_cmds) = (0usize, 0usize);
+    for_n(chunks.len()) { i => add_orgs = add_orgs + chunks[i].count; add_cmds = add_cmds + chunks[i].cmds.len() };
+    Vec::reserve(&mut out.starts, add_orgs);
+    Vec::reserve(&mut out.cmds, add_cmds);
+    let mut cmd_off = out.cmds.len() as i32;
+    for_n(chunks.len()) { i =>
+        let c = &chunks[i];
+        let n = c.count;
+        let mut j = 1usize;
+        while({ j <= n }) { Vec::push(&mut out.starts, c.starts[j] + cmd_off); j = j + 1 };
+        when(c.cmds.len() > 0) {
+            unsafe { vec_append_raw(&mut out.cmds, ptr_mut_address(Vec::as_mut_ptr(&c.cmds)), c.cmds.len()) }
+        };
+        cmd_off = cmd_off + (c.cmds.len() as i32);
+        out.count = out.count + n;
+        free_colony(&mut chunks[i])
+    };
+    free_vec(&mut chunks)
+}
+
 pub fn merge_colonies(chunks: Vec<Colony>) -> Colony {
     let mut out = empty_colony();
     merge_colonies_into(&mut out, chunks);
@@ -568,6 +589,21 @@ fn create_chunks_par(lo: usize, hi: usize, base_seed: u64, per_worker: usize, re
         ) };
         Vec::append(&mut l, r);
         l
+    }
+}
+
+pub fn append_initial_colony_wave(out: &mut Colony, count: usize, seed: u64, n_inputs: usize, tbl: &OpTable, prune: Bool) {
+    when(count == 0) { return((), @append_initial_colony_wave) };
+    let n_cpu = os_available_parallelism();
+    let workers = if(n_cpu < 1i64) { 1usize } else if(n_cpu > 64i64) { 64usize } else { n_cpu as usize };
+    if(workers <= 1 or { count < 1024 }) {
+        let chunk = build_colony_chunk(count, seed, n_inputs, tbl, prune);
+        append_colonies_into(out, Vec::from_array([chunk]))
+    } else {
+        let per = count / workers;
+        let rem = count % workers;
+        let chunks = create_chunks_par(0, workers, seed, per, rem, n_inputs, tbl, prune);
+        append_colonies_into(out, chunks)
     }
 }
 

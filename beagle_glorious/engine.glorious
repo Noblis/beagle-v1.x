@@ -16,7 +16,7 @@ use crate::vm::{
 use crate::genome::{
     Rng, OpTable, Colony, build_op_table, empty_colony, new_colony_cap, colony_push_script, merge_colonies, merge_colonies_into, free_colony, free_vec,
     with_rng, next_u64, splitmix_step, rng_usize, rng_f32, rng_f64,
-    mutate_script_s, crossover_scripts, create_initial_colony
+    mutate_script_s, crossover_scripts, create_initial_colony, append_initial_colony_wave
 };
 use crate::gpu::{GpuPool, open_gpu_pool, close_gpu_pool, score_colony_gpus};
 use crate::problems::{ProblemSpec, sample_experiments};
@@ -655,18 +655,45 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
 
     let op_tbl = build_op_table(&spec.allowed_ops, spec.n_adjunct);
     let t_init0 = monotonic();
-    let mut col = create_initial_colony(spec.initial_colony_size, cfg.seed, ni, &spec.allowed_ops, spec.n_adjunct, true);
+    let mut aborted_init = false;
+    let mut col = if(term.active) {
+        let target_n = spec.initial_colony_size;
+        let mut c = new_colony_cap(target_n, target_n * 52);
+        let wave_sz = if(target_n >= 2000000) { 100000usize } else if(target_n >= 200000) { 50000usize } else { target_n };
+        let mut built = 0usize;
+        let mut wave_i = 0u64;
+        while({ built < target_n and { not(aborted_init) } }) {
+            let rem = target_n - built;
+            let n_wave = if(rem < wave_sz) { rem } else { wave_sz };
+            let wseed = int_wrapping_add(cfg.seed, int_wrapping_mul(wave_i + 1u64, 11400714819323198485u64));
+            append_initial_colony_wave(&mut c, n_wave, wseed, ni, &op_tbl, true);
+            built = c.count;
+            wave_i = wave_i + 1u64;
+            let el_ms = (monotonic() - t_init0) / 1000000;
+            let pct = if(target_n > 0) { (built * 100) / target_n } else { 100 };
+            let init_bar_score = if(target_n > 0) { (((built as i64) * (max_gen_score as i64)) / (target_n as i64)) as i32 } else { max_gen_score };
+            let hof_w: Vec<String> = Vec::new();
+            let status_txt = if(built < target_n) {
+                str_cat(("(building initial colony: ", pct, "% — ", built, " / ", target_n, ")"))
+            } else {
+                String::from("(init complete — scoring Gen 1 on GPU...)")
+            };
+            let dash_w = render_dashboard(
+                spec.name.as_str(), fit_name, workers, gpu.summary.as_str(), cfg.seed,
+                el_ms, 0, 0, 0i64, el_ms, built, target_n, built,
+                init_bar_score, init_bar_score, max_gen_score, 0, 0, 0, status_txt.as_str(), "(initializing)", &hof_w
+            );
+            print(dash_w.as_str());
+            let k = tui_poll_key(&term);
+            when(k == 113i32 or { k == 81i32 }) { aborted_init = true }
+        };
+        c
+    } else {
+        create_initial_colony(spec.initial_colony_size, cfg.seed, ni, &spec.allowed_ops, spec.n_adjunct, true)
+    };
     let mut next_col = empty_colony();
     let init_ms = (monotonic() - t_init0) / 1000000;
-    if(term.active) {
-        let hof0: Vec<String> = Vec::new();
-        let dash0 = render_dashboard(
-            spec.name.as_str(), fit_name, workers, gpu.summary.as_str(), cfg.seed,
-            init_ms, 0, 0, 0i64, init_ms, col.count, spec.initial_colony_size, col.count,
-            0i32, 0i32, max_gen_score, 0, 0, 0, "(scoring Gen 1 on GPU...)", "(initializing)", &hof0
-        );
-        print(dash0.as_str())
-    } else when(not(cfg.quiet)) {
+    when(not(cfg.quiet) and { not(term.active) }) {
         on_log(str_cat(("Created initial colony of ", col.count, " organisms (", col.cmds.len(), " cmds) in ", init_ms, " ms")))
     };
 
@@ -684,7 +711,7 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
     let mut births_at_highest = total_births;
     let mut gen = 1usize;
     let mut err_msg = String::new();
-    let mut done = false;
+    let mut done = aborted_init;
     let mut verified_cmds: Vec<u64> = Vec::new();
     let mut best_val_pass = 0usize;
     let mut best_val_cmds: Vec<u64> = Vec::new();
