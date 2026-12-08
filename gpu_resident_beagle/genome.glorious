@@ -1,0 +1,622 @@
+// BEAGLE Genetic Operations & Flat SoA Colony Arena (`genome`):
+//   - Algebraic tail-resumptive `[1, 1]` `effect Rng` (zero global mutable state!)
+//   - Pure stack-balanced `mutate_script`, `crossover_scripts`, and 13-rule peephole optimizer
+//   - Zero-GC flat SoA `Colony` arena (`starts`, `cmds`, `scores`) directly uploadable to CUDA
+//   - Lock-free parallel `par_join` initial colony builder across all CPU cores
+
+use std::vec::{Vec};
+use crate::vm::{
+    MAX_SCRIPT_LEN, CmdKind, OpProps, op_props,
+    OP_END, OP_ADD, OP_CONST, OP_DIV, OP_DUP, OP_DEL, OP_LOAD, OP_MUL, OP_SIGN, OP_SQRT,
+    OP_CBRT, OP_SUB, OP_SWAP, OP_PASTE, OP_SQUARE, OP_CUBE, OP_COPY, OP_POW,
+    cmd_only, cmd_idx, cmd_const, cmd_op, cmd_get_idx, cmd_get_const, fold_unary_f32, fold_binary_f32
+};
+
+// ---------------------------------------------------------------- Algebraic Randomness Effect
+
+pub effect Rng {
+    [1, 1] next_u64() -> u64
+}
+
+// Fast zero-overhead PRNG helpers seeded by `effect Rng` for billion-iteration hot loops.
+#[inline(always)]
+fn fast_u64(s: &mut u64) -> u64 { splitmix_step(s) }
+
+#[inline(always)]
+fn fast_usize(s: &mut u64, bound: usize) -> usize {
+    if(bound <= 1) { 0 } else { (splitmix_step(s) as usize) % bound }
+}
+
+#[inline(always)]
+fn fast_f32(s: &mut u64) -> f32 {
+    let bits = int_and(int_shr(splitmix_step(s), 40u64), 16777215u64) as u32;
+    (bits as f32) * (1.0f32 / 16777216.0f32)
+}
+
+#[inline(always)]
+fn op_se(op: u32) -> i32 {
+    if(op == OP_LOAD or { op == OP_CONST } or { op == OP_DUP } or { op == OP_PASTE }) { 1i32 }
+    else if(op == OP_ADD or { op == OP_SUB } or { op == OP_MUL } or { op == OP_DIV } or { op == OP_DEL } or { op == OP_POW }) { -1i32 }
+    else { 0i32 }
+}
+
+// Pre-bucketed O(1) opcode lookup table: 12 buckets for (want_effect in {-1, 0, +1, any}) x (clamp(stack_sz, 0, 2)).
+pub struct OpTable {
+    pub ops: [[u32; 32]; 12],
+    pub lens: [usize; 12]
+}
+
+pub fn build_op_table(allowed: &Vec<u32>, n_adjunct: usize) -> OpTable {
+    let mut ops = [[0u32; 32]; 12];
+    let mut lens = [0usize; 12];
+    let lim = if(allowed.len() > n_adjunct) { allowed.len() - n_adjunct } else { allowed.len() };
+    let wants = [-1i32, 0i32, 1i32, 99i32];
+    for_n(4) { wi =>
+        let we = wants[wi];
+        for_n(3) { si =>
+            let ssz = si as i32;
+            let b = wi * 3 + si;
+            let mut nv = 0usize;
+            for_n(lim) { i =>
+                let op = allowed[i];
+                let p = op_props(op);
+                when((we == 99i32 or { p.stack_effect == we }) and { p.min_stack <= ssz }) {
+                    ops[b][nv] = op; nv = nv + 1
+                }
+            };
+            lens[b] = nv
+        }
+    };
+    OpTable { ops: ops, lens: lens }
+}
+#[inline(always)]
+pub fn splitmix_step(s: &mut u64) -> u64 {
+    *s = int_wrapping_add(*s, 11400714819323198485u64);
+    let mut z = *s;
+    z = int_wrapping_mul(int_xor(z, int_shr(z, 30u64)), 13787848793156543929u64);
+    z = int_wrapping_mul(int_xor(z, int_shr(z, 27u64)), 10723151780598845931u64);
+    int_xor(z, int_shr(z, 31u64))
+}
+
+#[inline(always)]
+pub fn with_rng<T, F, e: EffectRow>(seed: u64, body: F) -> T / {| e}
+    where F: Fn<(), Output = T, Effects = {Rng | e}>
+{
+    let mut st = seed;
+    handle { body() }() {
+        x => x,
+        next_u64() => splitmix_step(&mut st)
+    }
+}
+
+#[inline(always)]
+pub fn rng_usize(bound: usize) -> usize / {Rng} {
+    if(bound <= 1) { 0 } else { (next_u64() as usize) % bound }
+}
+
+#[inline(always)]
+pub fn rng_f32() -> f32 / {Rng} {
+    let bits = int_and(int_shr(next_u64(), 40u64), 16777215u64) as u32;
+    (bits as f32) * (1.0f32 / 16777216.0f32)
+}
+
+#[inline(always)]
+pub fn rng_f64() -> f64 / {Rng} {
+    let bits = int_and(int_shr(next_u64(), 11u64), 9007199254740991u64);
+    f64(int(bits)) * (1.0 / 9007199254740992.0)
+}
+
+#[inline(always)]
+pub fn rng_chance(p: f64) -> Bool / {Rng} { rng_f64() < p }
+
+// ---------------------------------------------------------------- Flat SoA Colony Arena
+
+pub struct Colony {
+    pub starts: Vec<i32>,   // len = count + 1; organism i owns cmds[starts[i]..starts[i+1]]
+    pub cmds: Vec<u64>,     // packed 8-byte GPU-native commands
+    pub scores: Vec<i32>,   // GPU-computed fitness rewards
+    pub count: usize
+}
+
+pub fn empty_colony() -> Colony {
+    Colony { starts: Vec::from_array([0i32]), cmds: Vec::new(), scores: Vec::new(), count: 0 }
+}
+
+pub fn new_colony_cap(org_cap: usize, cmd_cap: usize) -> Colony {
+    let mut starts: Vec<i32> = Vec::with_capacity(org_cap + 1);
+    Vec::push(&mut starts, 0i32);
+    Colony { starts: starts, cmds: Vec::with_capacity(cmd_cap), scores: Vec::new(), count: 0 }
+}
+
+#[inline(always)]
+pub fn colony_push_script(col: &mut Colony, buf: &[u64; 104], len: usize) {
+    let mut i = 0usize;
+    while({ i < len }) { Vec::push(&mut col.cmds, buf[i]); i = i + 1 };
+    Vec::push(&mut col.starts, col.cmds.len() as i32);
+    col.count = col.count + 1
+}
+
+pub fn free_vec<T>(v: &mut Vec<T>) {
+    when(Vec::capacity(&*v) > 0) {
+        unsafe { mem_free(ptr_mut_address(Vec::as_mut_ptr(&*v))) }
+    };
+    *v = Vec::new()
+}
+
+pub fn free_colony(col: &mut Colony) {
+    free_vec(&mut col.starts);
+    free_vec(&mut col.cmds);
+    free_vec(&mut col.scores);
+    col.count = 0
+}
+
+pub fn merge_colonies_into(out: &mut Colony, mut chunks: Vec<Colony>) {
+    let (mut total_orgs, mut total_cmds) = (0usize, 0usize);
+    for_n(chunks.len()) { i => total_orgs = total_orgs + chunks[i].count; total_cmds = total_cmds + chunks[i].cmds.len() };
+    Vec::clear(&mut out.starts);
+    Vec::clear(&mut out.cmds);
+    Vec::reserve(&mut out.starts, total_orgs + 1);
+    Vec::reserve(&mut out.cmds, total_cmds);
+    Vec::push(&mut out.starts, 0i32);
+    out.count = 0;
+    let mut cmd_off = 0i32;
+    for_n(chunks.len()) { i =>
+        let c = &chunks[i];
+        let n = c.count;
+        let mut j = 1usize;
+        while({ j <= n }) { Vec::push(&mut out.starts, c.starts[j] + cmd_off); j = j + 1 };
+        when(c.cmds.len() > 0) {
+            unsafe { vec_append_raw(&mut out.cmds, ptr_mut_address(Vec::as_mut_ptr(&c.cmds)), c.cmds.len()) }
+        };
+        cmd_off = cmd_off + (c.cmds.len() as i32);
+        out.count = out.count + n;
+        free_colony(&mut chunks[i])
+    };
+    free_vec(&mut chunks)
+}
+
+pub fn append_colonies_into(out: &mut Colony, mut chunks: Vec<Colony>) {
+    let (mut add_orgs, mut add_cmds) = (0usize, 0usize);
+    for_n(chunks.len()) { i => add_orgs = add_orgs + chunks[i].count; add_cmds = add_cmds + chunks[i].cmds.len() };
+    Vec::reserve(&mut out.starts, add_orgs);
+    Vec::reserve(&mut out.cmds, add_cmds);
+    let mut cmd_off = out.cmds.len() as i32;
+    for_n(chunks.len()) { i =>
+        let c = &chunks[i];
+        let n = c.count;
+        let mut j = 1usize;
+        while({ j <= n }) { Vec::push(&mut out.starts, c.starts[j] + cmd_off); j = j + 1 };
+        when(c.cmds.len() > 0) {
+            unsafe { vec_append_raw(&mut out.cmds, ptr_mut_address(Vec::as_mut_ptr(&c.cmds)), c.cmds.len()) }
+        };
+        cmd_off = cmd_off + (c.cmds.len() as i32);
+        out.count = out.count + n;
+        free_colony(&mut chunks[i])
+    };
+    free_vec(&mut chunks)
+}
+
+pub fn merge_colonies(chunks: Vec<Colony>) -> Colony {
+    let mut out = empty_colony();
+    merge_colonies_into(&mut out, chunks);
+    out
+}
+
+// ---------------------------------------------------------------- Stack-safe Command Generation
+
+const PI_F32: f32 = 3.14159265f32;
+const E_F32: f32  = 2.71828183f32;
+
+#[inline(always)]
+fn rand_const_s(st: &mut u64) -> u64 {
+    cmd_const((fast_usize(st, 11) as i32) as f32)
+}
+
+#[inline(always)]
+fn rand_load_s(st: &mut u64, n_inputs: usize) -> u64 {
+    cmd_idx(OP_LOAD, fast_usize(st, n_inputs) as u32)
+}
+
+#[inline(always)]
+fn rand_load_or_const_s(st: &mut u64, n_inputs: usize) -> u64 {
+    if(int_and(fast_u64(st), 1u64) == 0u64) { rand_load_s(st, n_inputs) } else { rand_const_s(st) }
+}
+
+#[inline(always)]
+fn rand_cmd_from_op(st: &mut u64, op: u32, n_inputs: usize, buf: &[u64; 104], len: usize) -> u64 {
+    if(op == OP_LOAD) { cmd_idx(OP_LOAD, fast_usize(st, n_inputs) as u32) }
+    else if(op == OP_PASTE) { cmd_idx(OP_PASTE, max_copy_idx(buf, len) + 1u32) }
+    else if(op == OP_CONST) {
+        let pct = fast_usize(st, 101);
+        if(pct >= 99) { cmd_const(PI_F32) }
+        else if(pct >= 98) { cmd_const(E_F32) }
+        else { cmd_const((fast_usize(st, 11) as i32) as f32) }
+    } else { cmd_only(op) }
+}
+
+// O(1) pre-bucketed opcode selection!
+#[inline(always)]
+fn rand_valid_cmd(st: &mut u64, n_inputs: usize, buf: &[u64; 104], len: usize, want_effect: i32, stack_sz: i32, tbl: &OpTable) -> u64 {
+    let wi = if(want_effect == -1i32) { 0usize } else if(want_effect == 0i32) { 1usize } else if(want_effect == 1i32) { 2usize } else { 3usize };
+    let si = if(stack_sz <= 0i32) { 0usize } else if(stack_sz == 1i32) { 1usize } else { 2usize };
+    let b = wi * 3 + si;
+    let nv = tbl.lens[b];
+    if(nv == 0) { rand_load_or_const_s(st, n_inputs) }
+    else { rand_cmd_from_op(st, tbl.ops[b][fast_usize(st, nv)], n_inputs, buf, len) }
+}
+
+// ---------------------------------------------------------------- Stack-safe Script Buffer Helpers
+
+#[inline(always)]
+fn buf_insert(buf: &mut [u64; 104], len: &mut usize, addr: usize, c: u64) {
+    let mut i = *len;
+    while({ i > addr }) { buf[i] = buf[i - 1]; i = i - 1 };
+    buf[addr] = c;
+    *len = *len + 1
+}
+
+#[inline(always)]
+fn buf_remove(buf: &mut [u64; 104], len: &mut usize, addr: usize) {
+    let n = *len;
+    let mut i = addr + 1;
+    while({ i < n }) { buf[i - 1] = buf[i]; i = i + 1 };
+    *len = n - 1;
+    buf[*len] = cmd_only(OP_END)
+}
+
+#[inline(always)]
+fn stack_at(buf: &[u64; 104], addr: usize) -> i32 {
+    let (mut acc, mut i) = (0i32, 0usize);
+    while({ i < addr }) { acc = acc + op_se(cmd_op(buf[i])); i = i + 1 };
+    acc
+}
+
+#[inline(always)]
+fn max_copy_idx(buf: &[u64; 104], len: usize) -> u32 {
+    let (mut mx, mut i) = (0u32, 0usize);
+    while({ i < len }) {
+        let c = buf[i];
+        when(cmd_op(c) == OP_COPY) { let id = cmd_get_idx(c); when(id > mx) { mx = id } };
+        i = i + 1
+    };
+    mx
+}
+
+#[inline(always)]
+fn find_copy_addr(buf: &[u64; 104], id: u32, paste_addr: usize) -> usize {
+    let mut i = paste_addr;
+    while({ i > 0 }) {
+        i = i - 1;
+        let c = buf[i];
+        when(cmd_op(c) == OP_COPY and { cmd_get_idx(c) == id }) { return(i, @find_copy_addr) }
+    };
+    0usize
+}
+
+fn insert_adjunct_if_needed(st: &mut u64, buf: &mut [u64; 104], len: &mut usize, c: u64, addr: usize) -> usize {
+    if(cmd_op(c) == OP_PASTE and { addr > 0 } and { *len < MAX_SCRIPT_LEN }) {
+        let copy_addr = fast_usize(st, addr) + 1;
+        buf_insert(buf, len, copy_addr, cmd_idx(OP_COPY, cmd_get_idx(c)));
+        1usize
+    } else { 0usize }
+}
+
+fn insert_random_at(st: &mut u64, buf: &mut [u64; 104], len: &mut usize, addr: usize, effect: i32, stack_sz: i32, n_inputs: usize, tbl: &OpTable) -> i32 {
+    if(effect == 2i32 or { effect == -2i32 }) {
+        let step = if(effect == 2i32) { 1i32 } else { -1i32 };
+        let c1 = rand_valid_cmd(st, n_inputs, buf, *len, step, stack_sz, tbl);
+        let c2 = rand_valid_cmd(st, n_inputs, buf, *len, step, stack_sz + step, tbl);
+        let c2_fix = if(cmd_op(c1) == OP_PASTE and { cmd_op(c2) == OP_PASTE }) { cmd_idx(OP_PASTE, cmd_get_idx(c1) + 1u32) } else { c2 };
+        buf_insert(buf, len, addr, c2_fix);
+        buf_insert(buf, len, addr, c1);
+        let mut added = 2usize;
+        added = added + insert_adjunct_if_needed(st, buf, len, c1, addr);
+        added = added + insert_adjunct_if_needed(st, buf, len, c2_fix, addr + added - 1);
+        added as i32
+    } else {
+        let c = rand_valid_cmd(st, n_inputs, buf, *len, effect, stack_sz, tbl);
+        buf_insert(buf, len, addr, c);
+        (insert_adjunct_if_needed(st, buf, len, c, addr) + 1) as i32
+    }
+}
+
+// ---------------------------------------------------------------- O(L) 13-Rule Peephole Redundancy Eliminator
+
+pub fn remove_redundant(buf: &mut [u64; 104], len: &mut usize) {
+    let mut addr = 0usize;
+    while({ addr + 1 < *len }) {
+        let (c1, c2) = (buf[addr], buf[addr + 1]);
+        let (o1, o2) = (cmd_op(c1), cmd_op(c2));
+        let mut back = 0usize; // 0 = advance, 1 = step back 1, 2 = jump to ca-1
+        let mut jump_to = 0usize;
+        if(o1 == OP_CONST and { cmd_get_const(c1) == 0.0f32 } and { o2 == OP_ADD or { o2 == OP_SUB } }) {
+            buf_remove(buf, len, addr); buf_remove(buf, len, addr); back = 1
+        } else if(o1 == OP_CONST and { cmd_get_const(c1) == 1.0f32 } and { o2 == OP_MUL or { o2 == OP_DIV } }) {
+            buf_remove(buf, len, addr); buf_remove(buf, len, addr); back = 1
+        } else if(o1 == OP_SWAP and { o2 == OP_ADD or { o2 == OP_MUL } }) {
+            buf_remove(buf, len, addr); back = 1
+        } else if((o1 == OP_SIGN and { o2 == OP_SIGN }) or { o1 == OP_SWAP and { o2 == OP_SWAP } }
+            or { o1 == OP_DUP and { o2 == OP_DEL } }
+            or { o1 == OP_SQUARE and { o2 == OP_SQRT } }
+            or { o1 == OP_CUBE and { o2 == OP_CBRT } }
+            or { o1 == OP_CBRT and { o2 == OP_CUBE } }
+            or { o1 == OP_CONST and { o2 == OP_DEL } }
+            or { o1 == OP_LOAD and { o2 == OP_DEL } }) {
+            buf_remove(buf, len, addr); buf_remove(buf, len, addr); back = 1
+        } else if(o1 == OP_COPY and { o2 == OP_PASTE } and { cmd_get_idx(c1) == cmd_get_idx(c2) }) {
+            buf_remove(buf, len, addr); buf[addr] = cmd_only(OP_DUP); back = 1
+        } else if(o1 == OP_PASTE and { o2 == OP_DEL }) {
+            let ca = find_copy_addr(buf, cmd_get_idx(c1), addr);
+            buf_remove(buf, len, addr); buf_remove(buf, len, addr); buf_remove(buf, len, ca);
+            back = 2; jump_to = if(ca > 0) { ca - 1 } else { 0 }
+        } else if(o1 == OP_DUP and { o2 == OP_SWAP }) {
+            buf_remove(buf, len, addr + 1); back = 1
+        } else if(o1 == OP_DUP and { o2 == OP_MUL }) {
+            buf_remove(buf, len, addr); buf[addr] = cmd_only(OP_SQUARE); back = 1
+        } else if(o1 == OP_CONST and { o2 == OP_CONST } and { addr + 2 < *len }) {
+            let o3 = cmd_op(buf[addr + 2]);
+            let (ok_b, rb) = fold_binary_f32(o3, cmd_get_const(c1), cmd_get_const(c2));
+            when(ok_b) {
+                buf[addr] = cmd_const(rb);
+                buf_remove(buf, len, addr + 1);
+                buf_remove(buf, len, addr + 1);
+                back = 1
+            }
+        } else when(o1 == OP_CONST) {
+            let (ok_u, ru) = fold_unary_f32(o2, cmd_get_const(c1));
+            when(ok_u) {
+                buf[addr] = cmd_const(ru);
+                buf_remove(buf, len, addr + 1);
+                back = 1
+            }
+        };
+        if(back == 1) { addr = if(addr > 0) { addr - 1 } else { 0 } }
+        else if(back == 2) { addr = jump_to }
+        else { addr = addr + 1 }
+    }
+}
+
+// ---------------------------------------------------------------- Exact BEAGLE Mutation
+
+fn mutate_const(st: &mut u64, v: f32) -> f32 {
+    let r = fast_usize(st, 100);
+    if(r > 90) { v + (if(int_and(fast_u64(st), 1u64) == 0u64) { 1.0f32 } else { -1.0f32 }) }
+    else if(r > 80) { 0.0f32 - v }
+    else if(r > 70) { if(int_and(fast_u64(st), 1u64) == 0u64) { v * 2.0f32 } else { v * 0.5f32 } }
+    else if(r > 60) { if(int_and(fast_u64(st), 1u64) == 0u64) { v * 10.0f32 } else { v * 0.1f32 } }
+    else if(r > 50) { v + (fast_f32(st) * 0.2f32 - 0.1f32) }
+    else if(r > 25) { v * (fast_f32(st) * 0.5f32 + 1.0f32) }
+    else { v / (fast_f32(st) * 0.5f32 + 1.0f32) }
+}
+
+fn mutate_at(st: &mut u64, buf: &mut [u64; 104], len: &mut usize, addr: usize, n_inputs: usize, tbl: &OpTable) -> i32 {
+    when(addr >= MAX_SCRIPT_LEN) { return(0i32, @mutate_at) };
+    // 0 = Insert, 1 = Delete, 2 = Replace
+    let mtype = if(addr == 0) { 2usize }
+        else if(*len > MAX_SCRIPT_LEN - 10) { if(addr == *len) { return(0i32, @mutate_at) } else { 1usize } }
+        else if(addr == *len) { 0usize }
+        else { fast_usize(st, 3) };
+    let sat = stack_at(buf, addr);
+    if(mtype == 1) {
+        let c = buf[addr];
+        let op = cmd_op(c);
+        when(op == OP_COPY) { return(0i32, @mutate_at) };
+        let se = 0i32 - op_se(op);
+        let new_sz = sat + se;
+        if(op == OP_PASTE) {
+            let ca = find_copy_addr(buf, cmd_get_idx(c), addr);
+            buf_remove(buf, len, addr);
+            buf_remove(buf, len, ca);
+            -2i32 + insert_random_at(st, buf, len, addr - 1, 0i32 - se, new_sz, n_inputs, tbl)
+        } else {
+            buf_remove(buf, len, addr);
+            if(se == 0i32) { -1i32 }
+            else { -1i32 + insert_random_at(st, buf, len, addr, 0i32 - se, new_sz, n_inputs, tbl) }
+        }
+    } else if(mtype == 2) {
+        let c = buf[addr];
+        let op = cmd_op(c);
+        when(op == OP_COPY) { return(0i32, @mutate_at) };
+        when(op == OP_CONST and { fast_usize(st, 100) < 60 }) {
+            buf[addr] = cmd_const(mutate_const(st, cmd_get_const(c)));
+            return(0i32, @mutate_at)
+        };
+        when(op == OP_LOAD and { fast_usize(st, 100) < 5 }) {
+            buf[addr] = rand_load_s(st, n_inputs);
+            return(0i32, @mutate_at)
+        };
+        when(addr == 0) {
+            buf[0] = rand_load_or_const_s(st, n_inputs);
+            return(0i32, @mutate_at)
+        };
+        let nc = rand_valid_cmd(st, n_inputs, buf, *len, 99i32, sat, tbl);
+        let se = op_se(cmd_op(nc)) - op_se(op);
+        let new_sz = sat + se;
+        when(new_sz < 1i32) { return(0i32, @mutate_at) };
+        if(op == OP_PASTE) {
+            let ca = find_copy_addr(buf, cmd_get_idx(c), addr);
+            buf[addr] = nc;
+            buf_remove(buf, len, ca);
+            let adj = insert_adjunct_if_needed(st, buf, len, nc, addr - 1) as i32;
+            if(se == 0i32) { -1i32 + adj }
+            else { -1i32 + insert_random_at(st, buf, len, addr + (adj as usize), 0i32 - se, new_sz, n_inputs, tbl) + adj }
+        } else {
+            buf[addr] = nc;
+            let adj = insert_adjunct_if_needed(st, buf, len, nc, addr) as i32;
+            let comp = addr + 1 + (adj as usize);
+            if(se == 0i32) { adj }
+            else { insert_random_at(st, buf, len, comp, 0i32 - se, new_sz, n_inputs, tbl) + adj }
+        }
+    } else {
+        let nc = rand_valid_cmd(st, n_inputs, buf, *len, 99i32, sat, tbl);
+        let se = op_se(cmd_op(nc));
+        let new_sz = sat + se;
+        when(new_sz < 1i32) { return(0i32, @mutate_at) };
+        buf_insert(buf, len, addr, nc);
+        let adj = insert_adjunct_if_needed(st, buf, len, nc, addr) as i32;
+        let comp = addr + 1 + (adj as usize);
+        if(se == 0i32) { 1i32 + adj }
+        else { 1i32 + insert_random_at(st, buf, len, comp, 0i32 - se, new_sz, n_inputs, tbl) + adj }
+    }
+}
+
+pub fn mutate_once_s(st: &mut u64, buf: &mut [u64; 104], len: &mut usize, n_inputs: usize, tbl: &OpTable) {
+    let thresh = 4294967296u64 / (*len as u64);
+    let mut addr = 0i32;
+    while({ addr <= (*len as i32) }) {
+        when(int_and(fast_u64(st), 4294967295u64) < thresh) {
+            let delta = mutate_at(st, buf, len, addr as usize, n_inputs, tbl);
+            addr = addr + delta;
+            when(addr < 0i32) { addr = 0i32 }
+        };
+        addr = addr + 1i32
+    }
+}
+
+pub fn mutate_script_s(st: &mut u64, buf: &mut [u64; 104], len: &mut usize, n_inputs: usize, tbl: &OpTable, prune: Bool) {
+    let pct = fast_usize(st, 100);
+    let reps = if(pct < 33) { 1 } else if(pct < 55) { 2 } else if(pct < 70) { 3 }
+        else if(pct < 80) { 4 } else if(pct < 87) { 5 } else if(pct < 91) { 6 }
+        else if(pct < 94) { 7 } else if(pct < 96) { 8 } else if(pct < 97) { 9 }
+        else if(pct < 98) { 10 } else if(pct < 99) { 11 } else { 12 };
+    let mut r = 0usize;
+    while({ r < reps }) { mutate_once_s(st, buf, len, n_inputs, tbl); r = r + 1 };
+    when(prune) { remove_redundant(buf, len) }
+}
+
+pub fn mutate_script(buf: &mut [u64; 104], len: &mut usize, n_inputs: usize, tbl: &OpTable, prune: Bool) / {Rng} {
+    let mut st = next_u64();
+    mutate_script_s(&mut st, buf, len, n_inputs, tbl, prune)
+}
+
+// ---------------------------------------------------------------- Stack-safe Subtree Crossover
+
+fn find_chunk_start(buf: &[u64; 104], end: usize) -> i32 {
+    let (mut eff, mut i) = (0i32, end as i32);
+    while({ i >= 0i32 }) {
+        let op = cmd_op(buf[i as usize]);
+        when(op == OP_COPY or { op == OP_PASTE }) { return(-1i32, @find_chunk_start) };
+        eff = eff + op_props(op).stack_effect;
+        when(eff == 1i32) { return(i, @find_chunk_start) };
+        i = i - 1i32
+    };
+    -1i32
+}
+
+pub fn crossover_scripts(buf: &mut [u64; 104], len: &mut usize, partner_cmds: &Vec<u64>, p_start: usize, p_len: usize, prune: Bool) -> Bool / {Rng} {
+    when(*len == 0 or { p_len == 0 }) { return(false, @crossover_scripts) };
+    let my_end = rng_usize(*len);
+    let my_start_i = find_chunk_start(buf, my_end);
+    when(my_start_i < 0i32) { return(false, @crossover_scripts) };
+    let my_start = my_start_i as usize;
+
+    let mut pbuf = [0u64; 104];
+    let mut plen = p_len;
+    let mut k = 0usize;
+    while({ k < p_len }) { pbuf[k] = partner_cmds[p_start + k]; k = k + 1 };
+    let mut pend = rng_usize(plen);
+    while({ pend > 0 and { cmd_op(pbuf[pend]) == OP_SWAP } }) { pend = pend - 1 };
+    let pstart_i = find_chunk_start(&pbuf, pend);
+    when(pstart_i < 0i32) { return(false, @crossover_scripts) };
+    let pstart = pstart_i as usize;
+
+    let my_chunk = my_end - my_start + 1;
+    let p_chunk = pend - pstart + 1;
+    let new_len = *len - my_chunk + p_chunk;
+    when(new_len == 0 or { new_len > MAX_SCRIPT_LEN }) { return(false, @crossover_scripts) };
+
+    let mut tmp = [0u64; 104];
+    let mut out_i = 0usize;
+    k = 0;
+    while({ k < my_start }) { tmp[out_i] = buf[k]; out_i = out_i + 1; k = k + 1 };
+    k = pstart;
+    while({ k <= pend }) { tmp[out_i] = pbuf[k]; out_i = out_i + 1; k = k + 1 };
+    k = my_end + 1;
+    while({ k < *len }) { tmp[out_i] = buf[k]; out_i = out_i + 1; k = k + 1 };
+    // Verify stack validity
+    let mut st = 0i32;
+    k = 0;
+    while({ k < out_i }) {
+        let p = op_props(cmd_op(tmp[k]));
+        when(st < p.min_stack) { return(false, @crossover_scripts) };
+        st = st + p.stack_effect;
+        k = k + 1
+    };
+    when(st != 1i32) { return(false, @crossover_scripts) };
+    k = 0;
+    while({ k < out_i }) { buf[k] = tmp[k]; k = k + 1 };
+    *len = out_i;
+    when(prune) { remove_redundant(buf, len) };
+    true
+}
+
+// ---------------------------------------------------------------- Parallel Initial Colony Builder
+
+fn build_colony_chunk(count: usize, seed: u64, n_inputs: usize, tbl: &OpTable, prune: Bool) -> Colony {
+    let mut col = new_colony_cap(count, count * 64);
+    with_rng(seed) {
+        let mut st = next_u64();
+        let mut buf = [0u64; 104];
+        let mut i = 0usize;
+        while({ i < count }) {
+            let mut len = 1usize;
+            buf[0] = rand_load_or_const_s(&mut st, n_inputs);
+            let reps = fast_usize(&mut st, 100);
+            let mut r = 0usize;
+            while({ r < reps }) {
+                mutate_script_s(&mut st, &mut buf, &mut len, n_inputs, tbl, prune);
+                r = r + 1
+            };
+            colony_push_script(&mut col, &buf, len);
+            i = i + 1
+        }
+    };
+    col
+}
+
+fn create_chunks_par(lo: usize, hi: usize, base_seed: u64, per_worker: usize, rem: usize, n_inputs: usize, tbl: &OpTable, prune: Bool) -> Vec<Colony> {
+    if(hi <= lo) { Vec::new() }
+    else if(hi - lo == 1) {
+        let cnt = per_worker + (if(lo < rem) { 1 } else { 0 });
+        let seed = int_wrapping_add(base_seed, int_wrapping_mul((lo + 1) as u64, 11400714819323198485u64));
+        Vec::from_array([build_colony_chunk(cnt, seed, n_inputs, tbl, prune)])
+    } else {
+        let mid = lo + (hi - lo) / 2;
+        let (mut l, mut r): (Vec<Colony>, Vec<Colony>) = (Vec::new(), Vec::new());
+        unsafe { par_join(
+            fn() -> i64 { l = create_chunks_par(lo, mid, base_seed, per_worker, rem, n_inputs, tbl, prune); 0 },
+            fn() -> i64 { r = create_chunks_par(mid, hi, base_seed, per_worker, rem, n_inputs, tbl, prune); 0 }
+        ) };
+        Vec::append(&mut l, r);
+        l
+    }
+}
+
+pub fn append_initial_colony_wave(out: &mut Colony, count: usize, seed: u64, n_inputs: usize, tbl: &OpTable, prune: Bool) {
+    when(count == 0) { return((), @append_initial_colony_wave) };
+    let n_cpu = os_available_parallelism();
+    let workers = if(n_cpu < 1i64) { 1usize } else if(n_cpu > 64i64) { 64usize } else { n_cpu as usize };
+    if(workers <= 1 or { count < 1024 }) {
+        let chunk = build_colony_chunk(count, seed, n_inputs, tbl, prune);
+        append_colonies_into(out, Vec::from_array([chunk]))
+    } else {
+        let per = count / workers;
+        let rem = count % workers;
+        let chunks = create_chunks_par(0, workers, seed, per, rem, n_inputs, tbl, prune);
+        append_colonies_into(out, chunks)
+    }
+}
+
+pub fn create_initial_colony(count: usize, seed: u64, n_inputs: usize, allowed: &Vec<u32>, n_adjunct: usize, prune: Bool) -> Colony {
+    let tbl = build_op_table(allowed, n_adjunct);
+    let n_cpu = os_available_parallelism();
+    let workers = if(n_cpu < 1i64) { 1usize } else if(n_cpu > 64i64) { 64usize } else { n_cpu as usize };
+    if(workers <= 1 or { count < 1024 }) {
+        build_colony_chunk(count, seed, n_inputs, &tbl, prune)
+    } else {
+        let per = count / workers;
+        let rem = count % workers;
+        let chunks = create_chunks_par(0, workers, seed, per, rem, n_inputs, &tbl, prune);
+        merge_colonies(chunks)
+    }
+}

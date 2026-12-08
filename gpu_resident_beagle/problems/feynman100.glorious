@@ -1,0 +1,1502 @@
+// Complete AI Feynman 100 Benchmark Suite (`Eq1`..`Eq100`) — 1:1 port of `Beagle/Run/Feynman100/Eq*.cs`.
+
+use std::vec::{Vec};
+use crate::genome::{Rng, rng_f32};
+
+extern "C" {
+    fn sqrt(x: f64) -> f64;
+    fn sin(x: f64) -> f64;
+    fn cos(x: f64) -> f64;
+    fn tan(x: f64) -> f64;
+    fn tanh(x: f64) -> f64;
+    fn exp(x: f64) -> f64;
+    fn log(x: f64) -> f64;
+    fn asin(x: f64) -> f64;
+    fn acos(x: f64) -> f64;
+    fn atan(x: f64) -> f64;
+    fn pow(x: f64, y: f64) -> f64;
+}
+
+const PI64: f64 = 3.14159265358979323846;
+
+#[inline(always)] fn rf() -> f64 / {Rng} { rng_f32() as f64 }
+#[inline(always)] fn m_sqrt(x: f64) -> f64 { unsafe { sqrt(x) } }
+#[inline(always)] fn m_sin(x: f64) -> f64 { unsafe { sin(x) } }
+#[inline(always)] fn m_cos(x: f64) -> f64 { unsafe { cos(x) } }
+#[inline(always)] fn m_tan(x: f64) -> f64 { unsafe { tan(x) } }
+#[inline(always)] fn m_tanh(x: f64) -> f64 { unsafe { tanh(x) } }
+#[inline(always)] fn m_exp(x: f64) -> f64 { unsafe { exp(x) } }
+#[inline(always)] fn m_log(x: f64) -> f64 { unsafe { log(x) } }
+#[inline(always)] fn m_asin(x: f64) -> f64 { unsafe { asin(x) } }
+#[inline(always)] fn m_acos(x: f64) -> f64 { unsafe { acos(x) } }
+#[inline(always)] fn m_atan(x: f64) -> f64 { unsafe { atan(x) } }
+#[inline(always)] fn m_pow(x: f64, y: f64) -> f64 { unsafe { pow(x, y) } }
+#[inline(always)] fn m_abs(x: f64) -> f64 { if(x < 0.0) { 0.0 - x } else { x } }
+
+
+fn eq_1(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let theta: f64 = 1.0 + rf ( ) * 2.0;
+    let result: f64 = m_exp ( (0.0 - theta) * theta / 2.0 ) / m_sqrt ( 2.0 * PI64 );
+    Vec::push(out_in, (theta) as f32);
+    (result) as f32
+}
+
+fn eq_2(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let theta: f64 = 1.0 + rf ( ) * 2.0;
+    let sigma: f64 = 1.0 + rf ( ) * 2.0;
+    let result: f64 = m_exp ( (0.0 - ( theta / sigma )) * ( theta / sigma ) / 2.0 ) / ( m_sqrt ( 2.0 * PI64 ) * sigma );
+    Vec::push(out_in, (theta) as f32);
+    Vec::push(out_in, (sigma) as f32);
+    (result) as f32
+}
+
+fn eq_3(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let theta: f64 = 1.0 + rf ( ) * 2.0;
+    let theta1: f64 = 1.0 + rf ( ) * 2.0;
+    let sigma: f64 = 1.0 + rf ( ) * 2.0;
+    let tmp: f64 = ( theta - theta1 ) / sigma;
+    let result: f64 = m_exp ( (0.0 - tmp) * tmp / 2.0 ) / ( m_sqrt ( 2.0 * PI64 ) * sigma );
+    Vec::push(out_in, (theta) as f32);
+    Vec::push(out_in, (theta1) as f32);
+    Vec::push(out_in, (sigma) as f32);
+    (result) as f32
+}
+
+fn eq_4(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let x1: f64 = 1.0 + rf ( ) * 4.0;
+    let x2: f64 = 1.0 + rf ( ) * 4.0;
+    let y1: f64 = 1.0 + rf ( ) * 4.0;
+    let y2: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = m_sqrt ( ( x2 - x1 ) * ( x2 - x1 ) + ( y2 - y1 ) * ( y2 - y1 ) );
+    Vec::push(out_in, (x1) as f32);
+    Vec::push(out_in, (x2) as f32);
+    Vec::push(out_in, (y1) as f32);
+    Vec::push(out_in, (y2) as f32);
+    (result) as f32
+}
+
+fn eq_5(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let g: f64 = 1.0 + rf ( ) * 1.0;
+    let m1: f64 = 1.0 + rf ( ) * 1.0;
+    let m2: f64 = 1.0 + rf ( ) * 1.0;
+    let x1: f64 = 3.0 + rf ( ) * 1.0;
+    let x2: f64 = 1.0 + rf ( ) * 1.0;
+    let y1: f64 = 3.0 + rf ( ) * 1.0;
+    let y2: f64 = 1.0 + rf ( ) * 1.0;
+    let z1: f64 = 3.0 + rf ( ) * 1.0;
+    let z2: f64 = 1.0 + rf ( ) * 1.0;
+    let dx: f64 = x2 - x1;
+    let dy: f64 = y2 - y1;
+    let dz: f64 = z2 - z1;
+    let result: f64 = ( g * m1 * m2 ) / ( dx * dx + dy * dy + dz * dz );
+    Vec::push(out_in, (g) as f32);
+    Vec::push(out_in, (m1) as f32);
+    Vec::push(out_in, (m2) as f32);
+    Vec::push(out_in, (x1) as f32);
+    Vec::push(out_in, (x2) as f32);
+    Vec::push(out_in, (y1) as f32);
+    Vec::push(out_in, (y2) as f32);
+    Vec::push(out_in, (z1) as f32);
+    Vec::push(out_in, (z2) as f32);
+    (result) as f32
+}
+
+fn eq_6(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let m0: f64 = 1.0 + rf ( ) * 4.0;
+    let v: f64 = 1.0 + rf ( ) * 1.0;
+    let c: f64 = 3.0 + rf ( ) * 7.0;
+    let result: f64 = m0 / m_sqrt ( 1.0 - ( v * v ) / ( c * c ) );
+    Vec::push(out_in, (m0) as f32);
+    Vec::push(out_in, (v) as f32);
+    Vec::push(out_in, (c) as f32);
+    (result) as f32
+}
+
+fn eq_7(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let x1: f64 = 1.0 + rf ( ) * 4.0;
+    let x2: f64 = 1.0 + rf ( ) * 4.0;
+    let x3: f64 = 1.0 + rf ( ) * 4.0;
+    let y1: f64 = 1.0 + rf ( ) * 4.0;
+    let y2: f64 = 1.0 + rf ( ) * 4.0;
+    let y3: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = x1 * y1 + x2 * y2 + x3 * y3;
+    Vec::push(out_in, (x1) as f32);
+    Vec::push(out_in, (x2) as f32);
+    Vec::push(out_in, (x3) as f32);
+    Vec::push(out_in, (y1) as f32);
+    Vec::push(out_in, (y2) as f32);
+    Vec::push(out_in, (y3) as f32);
+    (result) as f32
+}
+
+fn eq_8(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let mu: f64 = 1.0 + rf ( ) * 4.0;
+    let n: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = mu * n;
+    Vec::push(out_in, (mu) as f32);
+    Vec::push(out_in, (n) as f32);
+    (result) as f32
+}
+
+fn eq_9(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let m: f64 = 1.0 + rf ( ) * 4.0;
+    let v: f64 = 1.0 + rf ( ) * 4.0;
+    let u: f64 = 1.0 + rf ( ) * 4.0;
+    let w: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = 0.5 * m * ( v * v + u * u + w * w );
+    Vec::push(out_in, (m) as f32);
+    Vec::push(out_in, (v) as f32);
+    Vec::push(out_in, (u) as f32);
+    Vec::push(out_in, (w) as f32);
+    (result) as f32
+}
+
+fn eq_10(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let q1: f64 = 1.0 + rf ( ) * 4.0;
+    let q2: f64 = 1.0 + rf ( ) * 4.0;
+    let r: f64 = 1.0 + rf ( ) * 4.0;
+    let eps: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = ( q1 * q2 * r ) / ( 4.0 * PI64 * eps * r * r * r );
+    Vec::push(out_in, (q1) as f32);
+    Vec::push(out_in, (q2) as f32);
+    Vec::push(out_in, (r) as f32);
+    Vec::push(out_in, (eps) as f32);
+    (result) as f32
+}
+
+fn eq_11(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let q1: f64 = 1.0 + rf ( ) * 4.0;
+    let r: f64 = 1.0 + rf ( ) * 4.0;
+    let eps: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = ( q1 * r ) / ( 4.0 * PI64 * eps * r * r * r );
+    Vec::push(out_in, (q1) as f32);
+    Vec::push(out_in, (r) as f32);
+    Vec::push(out_in, (eps) as f32);
+    (result) as f32
+}
+
+fn eq_12(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let q2: f64 = 1.0 + rf ( ) * 4.0;
+    let e: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = q2 * e;
+    Vec::push(out_in, (q2) as f32);
+    Vec::push(out_in, (e) as f32);
+    (result) as f32
+}
+
+fn eq_13(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let q: f64 = 1.0 + rf ( ) * 4.0;
+    let ef: f64 = 1.0 + rf ( ) * 4.0;
+    let b: f64 = 1.0 + rf ( ) * 4.0;
+    let v: f64 = 1.0 + rf ( ) * 4.0;
+    let theta: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = q * ( ef + b * v * m_sin ( theta ) );
+    Vec::push(out_in, (q) as f32);
+    Vec::push(out_in, (ef) as f32);
+    Vec::push(out_in, (b) as f32);
+    Vec::push(out_in, (v) as f32);
+    Vec::push(out_in, (theta) as f32);
+    (result) as f32
+}
+
+fn eq_14(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let g: f64 = 1.0 + rf ( ) * 4.0;
+    let m1: f64 = 1.0 + rf ( ) * 4.0;
+    let m2: f64 = 1.0 + rf ( ) * 4.0;
+    let r1: f64 = 1.0 + rf ( ) * 4.0;
+    let r2: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = g * m1 * m2 * ( 1.0 / r2 - 1.0 / r1 );
+    Vec::push(out_in, (g) as f32);
+    Vec::push(out_in, (m1) as f32);
+    Vec::push(out_in, (m2) as f32);
+    Vec::push(out_in, (r1) as f32);
+    Vec::push(out_in, (r2) as f32);
+    (result) as f32
+}
+
+fn eq_15(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let m: f64 = 1.0 + rf ( ) * 4.0;
+    let g: f64 = 1.0 + rf ( ) * 4.0;
+    let z: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = m * g * z;
+    Vec::push(out_in, (m) as f32);
+    Vec::push(out_in, (g) as f32);
+    Vec::push(out_in, (z) as f32);
+    (result) as f32
+}
+
+fn eq_16(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let k: f64 = 1.0 + rf ( ) * 4.0;
+    let x: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = 0.5 * k * x * x;
+    Vec::push(out_in, (k) as f32);
+    Vec::push(out_in, (x) as f32);
+    (result) as f32
+}
+
+fn eq_17(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let x: f64 = 5.0 + rf ( ) * 5.0;
+    let u: f64 = 1.0 + rf ( ) * 1.0;
+    let c: f64 = 3.0 + rf ( ) * 17.0;
+    let t: f64 = 1.0 + rf ( ) * 1.0;
+    let result: f64 = ( x - u * t ) / m_sqrt ( 1.0 - ( u * u ) / ( c * c ) );
+    Vec::push(out_in, (x) as f32);
+    Vec::push(out_in, (u) as f32);
+    Vec::push(out_in, (c) as f32);
+    Vec::push(out_in, (t) as f32);
+    (result) as f32
+}
+
+fn eq_18(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let t: f64 = 1.0 + rf ( ) * 4.0;
+    let u: f64 = 1.0 + rf ( ) * 1.0;
+    let c: f64 = 3.0 + rf ( ) * 7.0;
+    let x: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = ( t - u * x / ( c * c ) ) / m_sqrt ( 1.0 - ( u * u ) / ( c * c ) );
+    Vec::push(out_in, (t) as f32);
+    Vec::push(out_in, (u) as f32);
+    Vec::push(out_in, (c) as f32);
+    Vec::push(out_in, (x) as f32);
+    (result) as f32
+}
+
+fn eq_19(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let m: f64 = 1.0 + rf ( ) * 4.0;
+    let v: f64 = 1.0 + rf ( ) * 1.0;
+    let c: f64 = 3.0 + rf ( ) * 7.0;
+    let result: f64 = ( m * v ) / m_sqrt ( 1.0 - ( v * v ) / ( c * c ) );
+    Vec::push(out_in, (m) as f32);
+    Vec::push(out_in, (v) as f32);
+    Vec::push(out_in, (c) as f32);
+    (result) as f32
+}
+
+fn eq_20(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let u: f64 = 1.0 + rf ( ) * 4.0;
+    let v: f64 = 1.0 + rf ( ) * 4.0;
+    let c: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = ( u + v ) / ( 1.0 + ( u * v / ( c * c ) ) );
+    Vec::push(out_in, (u) as f32);
+    Vec::push(out_in, (v) as f32);
+    Vec::push(out_in, (c) as f32);
+    (result) as f32
+}
+
+fn eq_21(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let m1: f64 = 1.0 + rf ( ) * 4.0;
+    let m2: f64 = 1.0 + rf ( ) * 4.0;
+    let r1: f64 = 1.0 + rf ( ) * 4.0;
+    let r2: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = ( m1 * r1 + m2 * r2 ) / ( m1 + m2 );
+    Vec::push(out_in, (m1) as f32);
+    Vec::push(out_in, (m2) as f32);
+    Vec::push(out_in, (r1) as f32);
+    Vec::push(out_in, (r2) as f32);
+    (result) as f32
+}
+
+fn eq_22(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let r: f64 = 1.0 + rf ( ) * 4.0;
+    let f: f64 = 1.0 + rf ( ) * 4.0;
+    let theta: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = r * f * m_sin ( theta );
+    Vec::push(out_in, (r) as f32);
+    Vec::push(out_in, (f) as f32);
+    Vec::push(out_in, (theta) as f32);
+    (result) as f32
+}
+
+fn eq_23(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let m: f64 = 1.0 + rf ( ) * 4.0;
+    let r: f64 = 1.0 + rf ( ) * 4.0;
+    let v: f64 = 1.0 + rf ( ) * 4.0;
+    let theta: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = m * r * v * m_sin ( theta );
+    Vec::push(out_in, (m) as f32);
+    Vec::push(out_in, (r) as f32);
+    Vec::push(out_in, (v) as f32);
+    Vec::push(out_in, (theta) as f32);
+    (result) as f32
+}
+
+fn eq_24(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let m: f64 = 1.0 + rf ( ) * 2.0;
+    let w: f64 = 1.0 + rf ( ) * 2.0;
+    let w1: f64 = 1.0 + rf ( ) * 2.0;
+    let x: f64 = 1.0 + rf ( ) * 2.0;
+    let result: f64 = 0.25 * m * ( w * w + w1 * w1 ) * ( x * x );
+    Vec::push(out_in, (m) as f32);
+    Vec::push(out_in, (w) as f32);
+    Vec::push(out_in, (w1) as f32);
+    Vec::push(out_in, (x) as f32);
+    (result) as f32
+}
+
+fn eq_25(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let q: f64 = 1.0 + rf ( ) * 4.0;
+    let c: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = q / c;
+    Vec::push(out_in, (q) as f32);
+    Vec::push(out_in, (c) as f32);
+    (result) as f32
+}
+
+fn eq_26(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let n: f64 = 0.0 + rf ( ) * 1.0;
+    let theta: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = m_asin ( n * m_sin ( theta ) );
+    Vec::push(out_in, (n) as f32);
+    Vec::push(out_in, (theta) as f32);
+    (result) as f32
+}
+
+fn eq_27(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let d1: f64 = 1.0 + rf ( ) * 4.0;
+    let d2: f64 = 1.0 + rf ( ) * 4.0;
+    let n: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = 1.0 / ( 1.0 / d1 + n / d2 );
+    Vec::push(out_in, (d1) as f32);
+    Vec::push(out_in, (d2) as f32);
+    Vec::push(out_in, (n) as f32);
+    (result) as f32
+}
+
+fn eq_28(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let w: f64 = 1.0 + rf ( ) * 9.0;
+    let c: f64 = 1.0 + rf ( ) * 9.0;
+    let result: f64 = w / c;
+    Vec::push(out_in, (w) as f32);
+    Vec::push(out_in, (c) as f32);
+    (result) as f32
+}
+
+fn eq_29(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let x1: f64 = 1.0 + rf ( ) * 4.0;
+    let x2: f64 = 1.0 + rf ( ) * 4.0;
+    let theta1: f64 = 1.0 + rf ( ) * 4.0;
+    let theta2: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = m_sqrt ( x1 * x1 + x2 * x2 - 2.0 * x1 * x2 * m_cos ( theta1 - theta2 ) );
+    Vec::push(out_in, (x1) as f32);
+    Vec::push(out_in, (x2) as f32);
+    Vec::push(out_in, (theta1) as f32);
+    Vec::push(out_in, (theta2) as f32);
+    (result) as f32
+}
+
+fn eq_30(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let l: f64 = 1.0 + rf ( ) * 4.0;
+    let n: f64 = 1.0 + rf ( ) * 4.0;
+    let theta: f64 = 1.0 + rf ( ) * 4.0;
+    let numerator: f64 = m_sin ( n * theta / 2.0 );
+    let denominator: f64 = m_sin ( theta / 2.0 );
+    let result: f64 = l * numerator * numerator / ( denominator * denominator );
+    Vec::push(out_in, (l) as f32);
+    Vec::push(out_in, (n) as f32);
+    Vec::push(out_in, (theta) as f32);
+    (result) as f32
+}
+
+fn eq_31(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let lambda: f64 = 1.0 + rf ( ) * 1.0;
+    let n: f64 = 1.0 + rf ( ) * 4.0;
+    let d: f64 = 2.0 + rf ( ) * 3.0;
+    let result: f64 = m_asin ( lambda / ( n * d ) );
+    Vec::push(out_in, (lambda) as f32);
+    Vec::push(out_in, (n) as f32);
+    Vec::push(out_in, (d) as f32);
+    (result) as f32
+}
+
+fn eq_32(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let q: f64 = 1.0 + rf ( ) * 4.0;
+    let a: f64 = 1.0 + rf ( ) * 4.0;
+    let eps: f64 = 1.0 + rf ( ) * 4.0;
+    let c: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = q * q * a * a / ( 6.0 * PI64 * eps * c * c * c );
+    Vec::push(out_in, (q) as f32);
+    Vec::push(out_in, (a) as f32);
+    Vec::push(out_in, (eps) as f32);
+    Vec::push(out_in, (c) as f32);
+    (result) as f32
+}
+
+fn eq_33(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let eps: f64 = 1.0 + rf ( ) * 1.0;
+    let c: f64 = 1.0 + rf ( ) * 1.0;
+    let e: f64 = 1.0 + rf ( ) * 1.0;
+    let r: f64 = 1.0 + rf ( ) * 1.0;
+    let w: f64 = 1.0 + rf ( ) * 1.0;
+    let w1: f64 = 3.0 + rf ( ) * 2.0;
+    let tmp: f64 = w * w - w1 * w1;
+    let result: f64 = ( 1.0 / 2.0 * eps * c * e * e ) * ( 8.0 * PI64 * r * r / 3.0 ) * ( w * w * w * w / tmp );
+    Vec::push(out_in, (eps) as f32);
+    Vec::push(out_in, (c) as f32);
+    Vec::push(out_in, (e) as f32);
+    Vec::push(out_in, (r) as f32);
+    Vec::push(out_in, (w) as f32);
+    Vec::push(out_in, (w1) as f32);
+    (result) as f32
+}
+
+fn eq_34(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let q: f64 = 1.0 + rf ( ) * 4.0;
+    let v: f64 = 1.0 + rf ( ) * 4.0;
+    let b: f64 = 1.0 + rf ( ) * 4.0;
+    let p: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = q * v * b / p;
+    Vec::push(out_in, (q) as f32);
+    Vec::push(out_in, (v) as f32);
+    Vec::push(out_in, (b) as f32);
+    Vec::push(out_in, (p) as f32);
+    (result) as f32
+}
+
+fn eq_35(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let w: f64 = 1.0 + rf ( ) * 4.0;
+    let v: f64 = 1.0 + rf ( ) * 1.0;
+    let c: f64 = 3.0 + rf ( ) * 7.0;
+    let result: f64 = w / ( 1.0 - v / c );
+    Vec::push(out_in, (w) as f32);
+    Vec::push(out_in, (v) as f32);
+    Vec::push(out_in, (c) as f32);
+    (result) as f32
+}
+
+fn eq_36(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let v: f64 = 1.0 + rf ( ) * 1.0;
+    let c: f64 = 3.0 + rf ( ) * 7.0;
+    let w: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = ( 1.0 + v / c ) / ( m_sqrt ( 1.0 - v * v / ( c * c ) ) ) * w;
+    Vec::push(out_in, (v) as f32);
+    Vec::push(out_in, (c) as f32);
+    Vec::push(out_in, (w) as f32);
+    (result) as f32
+}
+
+fn eq_37(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let h: f64 = 1.0 + rf ( ) * 4.0;
+    let w: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = h * w;
+    Vec::push(out_in, (h) as f32);
+    Vec::push(out_in, (w) as f32);
+    (result) as f32
+}
+
+fn eq_38(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let l1: f64 = 1.0 + rf ( ) * 4.0;
+    let l2: f64 = 1.0 + rf ( ) * 4.0;
+    let sigma: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = l1 + l2 + 2.0 * m_sqrt ( l1 * l2 ) * m_cos ( sigma );
+    Vec::push(out_in, (l1) as f32);
+    Vec::push(out_in, (l2) as f32);
+    Vec::push(out_in, (sigma) as f32);
+    (result) as f32
+}
+
+fn eq_39(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let eps: f64 = 1.0 + rf ( ) * 4.0;
+    let h: f64 = 1.0 + rf ( ) * 4.0;
+    let m: f64 = 1.0 + rf ( ) * 4.0;
+    let q: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = ( 4.0 * PI64 * eps * h * h ) / ( m * q * q );
+    Vec::push(out_in, (eps) as f32);
+    Vec::push(out_in, (h) as f32);
+    Vec::push(out_in, (m) as f32);
+    Vec::push(out_in, (q) as f32);
+    (result) as f32
+}
+
+fn eq_40(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let p: f64 = 1.0 + rf ( ) * 4.0;
+    let v: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = 3.0 / 2.0 * p * v;
+    Vec::push(out_in, (p) as f32);
+    Vec::push(out_in, (v) as f32);
+    (result) as f32
+}
+
+fn eq_41(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let y: f64 = 2.0 + rf ( ) * 3.0;
+    let p: f64 = 1.0 + rf ( ) * 4.0;
+    let gamma: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = 1.0 / ( y - 1.0 ) * p * gamma;
+    Vec::push(out_in, (y) as f32);
+    Vec::push(out_in, (p) as f32);
+    Vec::push(out_in, (gamma) as f32);
+    (result) as f32
+}
+
+fn eq_42(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let n: f64 = 1.0 + rf ( ) * 4.0;
+    let k: f64 = 1.0 + rf ( ) * 4.0;
+    let t: f64 = 1.0 + rf ( ) * 4.0;
+    let v: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = n * k * t / v;
+    Vec::push(out_in, (n) as f32);
+    Vec::push(out_in, (k) as f32);
+    Vec::push(out_in, (t) as f32);
+    Vec::push(out_in, (v) as f32);
+    (result) as f32
+}
+
+fn eq_43(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let n: f64 = 1.0 + rf ( ) * 4.0;
+    let m: f64 = 1.0 + rf ( ) * 4.0;
+    let w: f64 = 1.0 + rf ( ) * 4.0;
+    let x: f64 = 1.0 + rf ( ) * 4.0;
+    let k: f64 = 1.0 + rf ( ) * 4.0;
+    let t: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = n * m_exp ( m * w * x / ( k * t ) );
+    Vec::push(out_in, (n) as f32);
+    Vec::push(out_in, (m) as f32);
+    Vec::push(out_in, (w) as f32);
+    Vec::push(out_in, (x) as f32);
+    Vec::push(out_in, (k) as f32);
+    Vec::push(out_in, (t) as f32);
+    (result) as f32
+}
+
+fn eq_44(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let h: f64 = 1.0 + rf ( ) * 4.0;
+    let w: f64 = 1.0 + rf ( ) * 4.0;
+    let c: f64 = 1.0 + rf ( ) * 4.0;
+    let k: f64 = 1.0 + rf ( ) * 4.0;
+    let t: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = ( h * w * w * w ) / ( PI64 * PI64 * c * c * ( m_exp ( ( h * w ) / ( k * t ) ) - 1.0 ) );
+    Vec::push(out_in, (h) as f32);
+    Vec::push(out_in, (w) as f32);
+    Vec::push(out_in, (c) as f32);
+    Vec::push(out_in, (k) as f32);
+    Vec::push(out_in, (t) as f32);
+    (result) as f32
+}
+
+fn eq_45(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let u: f64 = 1.0 + rf ( ) * 4.0;
+    let q: f64 = 1.0 + rf ( ) * 4.0;
+    let v: f64 = 1.0 + rf ( ) * 4.0;
+    let d: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = u * q * v / d;
+    Vec::push(out_in, (u) as f32);
+    Vec::push(out_in, (q) as f32);
+    Vec::push(out_in, (v) as f32);
+    Vec::push(out_in, (d) as f32);
+    (result) as f32
+}
+
+fn eq_46(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let u: f64 = 1.0 + rf ( ) * 4.0;
+    let k: f64 = 1.0 + rf ( ) * 4.0;
+    let t: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = u * k * t;
+    Vec::push(out_in, (u) as f32);
+    Vec::push(out_in, (k) as f32);
+    Vec::push(out_in, (t) as f32);
+    (result) as f32
+}
+
+fn eq_47(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let gamma: f64 = 2.0 + rf ( ) * 3.0;
+    let k: f64 = 1.0 + rf ( ) * 4.0;
+    let v: f64 = 1.0 + rf ( ) * 4.0;
+    let a: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = ( 1.0 / ( gamma - 1.0 ) ) * ( k * v / a );
+    Vec::push(out_in, (gamma) as f32);
+    Vec::push(out_in, (k) as f32);
+    Vec::push(out_in, (v) as f32);
+    Vec::push(out_in, (a) as f32);
+    (result) as f32
+}
+
+fn eq_48(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let n: f64 = 1.0 + rf ( ) * 4.0;
+    let k: f64 = 1.0 + rf ( ) * 4.0;
+    let t: f64 = 1.0 + rf ( ) * 4.0;
+    let v2: f64 = 1.0 + rf ( ) * 4.0;
+    let v1: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = n * k * t * m_log ( v2 / v1 );
+    Vec::push(out_in, (n) as f32);
+    Vec::push(out_in, (k) as f32);
+    Vec::push(out_in, (t) as f32);
+    Vec::push(out_in, (v2) as f32);
+    Vec::push(out_in, (v1) as f32);
+    (result) as f32
+}
+
+fn eq_49(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let gamma: f64 = 1.0 + rf ( ) * 4.0;
+    let pr: f64 = 1.0 + rf ( ) * 4.0;
+    let p: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = m_sqrt ( gamma * pr / p );
+    Vec::push(out_in, (gamma) as f32);
+    Vec::push(out_in, (pr) as f32);
+    Vec::push(out_in, (p) as f32);
+    (result) as f32
+}
+
+fn eq_50(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let m: f64 = 1.0 + rf ( ) * 4.0;
+    let c: f64 = 3.0 + rf ( ) * 7.0;
+    let v: f64 = 1.0 + rf ( ) * 1.0;
+    let result: f64 = m * c * c / m_sqrt ( 1.0 - v * v / ( c * c ) );
+    Vec::push(out_in, (m) as f32);
+    Vec::push(out_in, (c) as f32);
+    Vec::push(out_in, (v) as f32);
+    (result) as f32
+}
+
+fn eq_51(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let x1: f64 = rf ( ) * 2.0 + 1.0;
+    let w: f64 = rf ( ) * 2.0 + 1.0;
+    let t: f64 = rf ( ) * 2.0 + 1.0;
+    let a: f64 = rf ( ) * 2.0 + 1.0;
+    let cos: f64 = m_cos ( w * t );
+    let result: f64 = x1 * ( cos + a * cos * cos );
+    Vec::push(out_in, (x1) as f32);
+    Vec::push(out_in, (w) as f32);
+    Vec::push(out_in, (t) as f32);
+    Vec::push(out_in, (a) as f32);
+    (result) as f32
+}
+
+fn eq_52(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let k: f64 = rf ( ) * 4.0 + 1.0;
+    let t2: f64 = rf ( ) * 4.0 + 1.0;
+    let t1: f64 = rf ( ) * 4.0 + 1.0;
+    let a: f64 = rf ( ) * 4.0 + 1.0;
+    let d: f64 = rf ( ) * 4.0 + 1.0;
+    let result: f64 = k * ( t2 - t1 ) * a / d;
+    Vec::push(out_in, (k) as f32);
+    Vec::push(out_in, (t2) as f32);
+    Vec::push(out_in, (t1) as f32);
+    Vec::push(out_in, (a) as f32);
+    Vec::push(out_in, (d) as f32);
+    (result) as f32
+}
+
+fn eq_53(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let p: f64 = rf ( ) * 4.0 + 1.0;
+    let r: f64 = rf ( ) * 4.0 + 1.0;
+    let result: f64 = p / ( 4.0 * PI64 * r * r );
+    Vec::push(out_in, (p) as f32);
+    Vec::push(out_in, (r) as f32);
+    (result) as f32
+}
+
+fn eq_54(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let eps: f64 = rf ( ) * 4.0 + 1.0;
+    let q: f64 = rf ( ) * 4.0 + 1.0;
+    let r: f64 = rf ( ) * 4.0 + 1.0;
+    let result: f64 = q / ( 4.0 * PI64 * eps * r );
+    Vec::push(out_in, (q) as f32);
+    Vec::push(out_in, (eps) as f32);
+    Vec::push(out_in, (r) as f32);
+    (result) as f32
+}
+
+fn eq_55(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let eps: f64 = rf ( ) * 2.0 + 1.0;
+    let p: f64 = rf ( ) * 2.0 + 1.0;
+    let theta: f64 = rf ( ) * 2.0 + 1.0;
+    let r: f64 = rf ( ) * 2.0 + 1.0;
+    let result: f64 = 1.0 / ( 4.0 * PI64 * eps ) * ( p * m_cos ( theta ) / r * r );
+    Vec::push(out_in, (eps) as f32);
+    Vec::push(out_in, (p) as f32);
+    Vec::push(out_in, (theta) as f32);
+    Vec::push(out_in, (r) as f32);
+    (result) as f32
+}
+
+fn eq_56(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let eps: f64 = rf ( ) * 2.0 + 1.0;
+    let p: f64 = rf ( ) * 2.0 + 1.0;
+    let z: f64 = rf ( ) * 2.0 + 1.0;
+    let r: f64 = rf ( ) * 2.0 + 1.0;
+    let x: f64 = rf ( ) * 2.0 + 1.0;
+    let y: f64 = rf ( ) * 2.0 + 1.0;
+    let term1: f64 = 3.0 / ( 4.0 * PI64 * eps );
+    let term2: f64 = p * z / m_pow ( r , 5.0 );
+    let term3: f64 = m_sqrt ( x * x + y * y );
+    let result: f64 = term1 * term2 * term3;
+    Vec::push(out_in, (eps) as f32);
+    Vec::push(out_in, (p) as f32);
+    Vec::push(out_in, (z) as f32);
+    Vec::push(out_in, (r) as f32);
+    Vec::push(out_in, (x) as f32);
+    Vec::push(out_in, (y) as f32);
+    (result) as f32
+}
+
+fn eq_57(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let eps: f64 = rf ( ) * 2.0 + 1.0;
+    let p: f64 = rf ( ) * 2.0 + 1.0;
+    let r: f64 = rf ( ) * 2.0 + 1.0;
+    let theta: f64 = rf ( ) * 2.0 + 1.0;
+    let denominator1: f64 = 4.0 * PI64 * eps;
+    let denominator2: f64 = r * r * r * m_cos ( theta ) * m_sin ( theta );
+    let result: f64 = ( 3.0 / denominator1 ) * ( p / denominator2 );
+    Vec::push(out_in, (eps) as f32);
+    Vec::push(out_in, (p) as f32);
+    Vec::push(out_in, (r) as f32);
+    Vec::push(out_in, (theta) as f32);
+    (result) as f32
+}
+
+fn eq_58(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let q: f64 = rf ( ) * 4.0 + 1.0;
+    let eps: f64 = rf ( ) * 4.0 + 1.0;
+    let d: f64 = rf ( ) * 4.0 + 1.0;
+    let result: f64 = ( 3.0 / 5.0 ) * ( q * q / ( 4.0 * PI64 * eps * d ) );
+    Vec::push(out_in, (q) as f32);
+    Vec::push(out_in, (eps) as f32);
+    Vec::push(out_in, (d) as f32);
+    (result) as f32
+}
+
+fn eq_59(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let eps: f64 = rf ( ) * 4.0 + 1.0;
+    let e: f64 = rf ( ) * 4.0 + 1.0;
+    let result: f64 = eps * e * e / 2.0;
+    Vec::push(out_in, (eps) as f32);
+    Vec::push(out_in, (e) as f32);
+    (result) as f32
+}
+
+fn eq_60(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let sigma: f64 = rf ( ) * 4.0 + 1.0;
+    let eps: f64 = rf ( ) * 4.0 + 1.0;
+    let chi: f64 = rf ( ) * 4.0 + 1.0;
+    let result: f64 = ( sigma / eps ) * ( 1.0 / ( 1.0 + chi ) );
+    Vec::push(out_in, (sigma) as f32);
+    Vec::push(out_in, (eps) as f32);
+    Vec::push(out_in, (chi) as f32);
+    (result) as f32
+}
+
+fn eq_61(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let q: f64 = rf ( ) * 2.0 + 1.0;
+    let e: f64 = rf ( ) * 2.0 + 1.0;
+    let m: f64 = rf ( ) * 2.0 + 1.0;
+    let w0: f64 = rf ( ) * 2.0 + 3.0;
+    let w: f64 = rf ( ) * 1.0 + 1.0;
+    let result: f64 = ( q * e ) / ( m * ( w0 * w0 + w * w ) );
+    Vec::push(out_in, (q) as f32);
+    Vec::push(out_in, (e) as f32);
+    Vec::push(out_in, (m) as f32);
+    Vec::push(out_in, (w0) as f32);
+    Vec::push(out_in, (w) as f32);
+    (result) as f32
+}
+
+fn eq_62(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let n: f64 = rf ( ) * 2.0 + 1.0;
+    let p: f64 = rf ( ) * 2.0 + 1.0;
+    let e: f64 = rf ( ) * 2.0 + 1.0;
+    let theta: f64 = rf ( ) * 2.0 + 1.0;
+    let k: f64 = rf ( ) * 2.0 + 1.0;
+    let t: f64 = rf ( ) * 2.0 + 1.0;
+    let result: f64 = n * ( 1.0 + p * e * m_cos ( theta ) / ( k * t ) );
+    Vec::push(out_in, (n) as f32);
+    Vec::push(out_in, (p) as f32);
+    Vec::push(out_in, (e) as f32);
+    Vec::push(out_in, (theta) as f32);
+    Vec::push(out_in, (k) as f32);
+    Vec::push(out_in, (t) as f32);
+    (result) as f32
+}
+
+fn eq_63(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let n: f64 = rf ( ) * 4.0 + 1.0;
+    let p: f64 = rf ( ) * 4.0 + 1.0;
+    let e: f64 = rf ( ) * 4.0 + 1.0;
+    let k: f64 = rf ( ) * 4.0 + 1.0;
+    let t: f64 = rf ( ) * 4.0 + 1.0;
+    let result: f64 = ( n * p * p * e ) / ( 3.0 * k * t );
+    Vec::push(out_in, (n) as f32);
+    Vec::push(out_in, (p) as f32);
+    Vec::push(out_in, (e) as f32);
+    Vec::push(out_in, (k) as f32);
+    Vec::push(out_in, (t) as f32);
+    (result) as f32
+}
+
+fn eq_64(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let n: f64 = rf ( ) * 1.0 + 0.0;
+    let alpha: f64 = rf ( ) * 1.0 + 0.0;
+    let eps: f64 = rf ( ) * 1.0 + 1.0;
+    let e: f64 = rf ( ) * 1.0 + 1.0;
+    let result: f64 = n * alpha / ( 1.0 - n * alpha / 3.0 ) * eps * e;
+    Vec::push(out_in, (n) as f32);
+    Vec::push(out_in, (alpha) as f32);
+    Vec::push(out_in, (eps) as f32);
+    Vec::push(out_in, (e) as f32);
+    (result) as f32
+}
+
+fn eq_65(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let n: f64 = rf ( ) * 1.0 + 0.0;
+    let alpha: f64 = rf ( ) * 1.0 + 0.0;
+    let result: f64 = 1.0 + n * alpha / ( 1.0 - n * alpha / 3.0 );
+    Vec::push(out_in, (n) as f32);
+    Vec::push(out_in, (alpha) as f32);
+    (result) as f32
+}
+
+fn eq_66(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let eps: f64 = rf ( ) * 4.0 + 1.0;
+    let c: f64 = rf ( ) * 4.0 + 1.0;
+    let l: f64 = rf ( ) * 4.0 + 1.0;
+    let r: f64 = rf ( ) * 4.0 + 1.0;
+    let result: f64 = 1.0 / ( 4.0 * PI64 * eps * c * c ) * ( 2.0 * l / r );
+    Vec::push(out_in, (eps) as f32);
+    Vec::push(out_in, (c) as f32);
+    Vec::push(out_in, (l) as f32);
+    Vec::push(out_in, (r) as f32);
+    (result) as f32
+}
+
+fn eq_67(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let p: f64 = rf ( ) * 4.0 + 1.0;
+    let v: f64 = rf ( ) * 1.0 + 1.0;
+    let c: f64 = rf ( ) * 7.0 + 3.0;
+    let result: f64 = p / m_sqrt ( 1.0 - v * v / ( c * c ) );
+    Vec::push(out_in, (p) as f32);
+    Vec::push(out_in, (v) as f32);
+    Vec::push(out_in, (c) as f32);
+    (result) as f32
+}
+
+fn eq_68(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let p: f64 = rf ( ) * 4.0 + 1.0;
+    let v: f64 = rf ( ) * 1.0 + 1.0;
+    let c: f64 = rf ( ) * 7.0 + 3.0;
+    let result: f64 = p * v / m_sqrt ( 1.0 - v * v / ( c * c ) );
+    Vec::push(out_in, (p) as f32);
+    Vec::push(out_in, (v) as f32);
+    Vec::push(out_in, (c) as f32);
+    (result) as f32
+}
+
+fn eq_69(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let u: f64 = rf ( ) * 4.0 + 1.0;
+    let b: f64 = rf ( ) * 4.0 + 1.0;
+    let theta: f64 = rf ( ) * 4.0 + 1.0;
+    let result: f64 = (0.0 - u) * b * m_cos ( theta );
+    Vec::push(out_in, (u) as f32);
+    Vec::push(out_in, (b) as f32);
+    Vec::push(out_in, (theta) as f32);
+    (result) as f32
+}
+
+fn eq_70(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let p: f64 = rf ( ) * 4.0 + 1.0;
+    let e: f64 = rf ( ) * 4.0 + 1.0;
+    let theta: f64 = rf ( ) * 4.0 + 1.0;
+    let result: f64 = (0.0 - p) * e * m_cos ( theta );
+    Vec::push(out_in, (p) as f32);
+    Vec::push(out_in, (e) as f32);
+    Vec::push(out_in, (theta) as f32);
+    (result) as f32
+}
+
+fn eq_71(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let q: f64 = rf ( ) * 4.0 + 1.0;
+    let eps: f64 = rf ( ) * 4.0 + 1.0;
+    let r: f64 = rf ( ) * 4.0 + 1.0;
+    let v: f64 = rf ( ) * 1.0 + 1.0;
+    let c: f64 = rf ( ) * 7.0 + 3.0;
+    let result: f64 = q / ( 4.0 * PI64 * eps * r * ( 1.0 - v / c ) );
+    Vec::push(out_in, (q) as f32);
+    Vec::push(out_in, (eps) as f32);
+    Vec::push(out_in, (r) as f32);
+    Vec::push(out_in, (v) as f32);
+    Vec::push(out_in, (c) as f32);
+    (result) as f32
+}
+
+fn eq_72(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let omega: f64 = rf ( ) * 2.0 + 2.0;
+    let c: f64 = rf ( ) * 2.0 + 4.0;
+    let d: f64 = rf ( ) * 1.0 + 1.0;
+    let denom: f64 = c * c - PI64 * PI64 / ( d * d );
+    let result: f64 = m_sqrt ( omega * omega / denom );
+    Vec::push(out_in, (omega) as f32);
+    Vec::push(out_in, (c) as f32);
+    Vec::push(out_in, (d) as f32);
+    (result) as f32
+}
+
+fn eq_73(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let eps: f64 = rf ( ) * 4.0 + 1.0;
+    let c: f64 = rf ( ) * 4.0 + 1.0;
+    let e: f64 = rf ( ) * 4.0 + 1.0;
+    let result: f64 = eps * c * e * e;
+    Vec::push(out_in, (eps) as f32);
+    Vec::push(out_in, (c) as f32);
+    Vec::push(out_in, (e) as f32);
+    (result) as f32
+}
+
+fn eq_74(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let eps: f64 = rf ( ) * 4.0 + 1.0;
+    let e: f64 = rf ( ) * 4.0 + 1.0;
+    let result: f64 = eps * e * e;
+    Vec::push(out_in, (eps) as f32);
+    Vec::push(out_in, (e) as f32);
+    (result) as f32
+}
+
+fn eq_75(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let q: f64 = rf ( ) * 4.0 + 1.0;
+    let v: f64 = rf ( ) * 4.0 + 1.0;
+    let r: f64 = rf ( ) * 4.0 + 1.0;
+    let result: f64 = q * v / ( 2.0 * PI64 * r );
+    Vec::push(out_in, (q) as f32);
+    Vec::push(out_in, (v) as f32);
+    Vec::push(out_in, (r) as f32);
+    (result) as f32
+}
+
+fn eq_76(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let q: f64 = 1.0 + rf ( ) * 4.0;
+    let v: f64 = 1.0 + rf ( ) * 4.0;
+    let r: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = q * v * r / 2.0;
+    Vec::push(out_in, (q) as f32);
+    Vec::push(out_in, (v) as f32);
+    Vec::push(out_in, (r) as f32);
+    (result) as f32
+}
+
+fn eq_77(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let g: f64 = 1.0 + rf ( ) * 4.0;
+    let q: f64 = 1.0 + rf ( ) * 4.0;
+    let b: f64 = 1.0 + rf ( ) * 4.0;
+    let m: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = g * q * b / ( 2.0 * m );
+    Vec::push(out_in, (g) as f32);
+    Vec::push(out_in, (q) as f32);
+    Vec::push(out_in, (b) as f32);
+    Vec::push(out_in, (m) as f32);
+    (result) as f32
+}
+
+fn eq_78(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let q: f64 = 1.0 + rf ( ) * 4.0;
+    let h: f64 = 1.0 + rf ( ) * 4.0;
+    let m: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = q * h / ( 4.0 * PI64 * m );
+    Vec::push(out_in, (q) as f32);
+    Vec::push(out_in, (h) as f32);
+    Vec::push(out_in, (m) as f32);
+    (result) as f32
+}
+
+fn eq_79(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let g: f64 = 1.0 + rf ( ) * 4.0;
+    let u: f64 = 1.0 + rf ( ) * 4.0;
+    let b: f64 = 1.0 + rf ( ) * 4.0;
+    let j: f64 = 1.0 + rf ( ) * 4.0;
+    let h: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = g * u * b * j / h;
+    Vec::push(out_in, (g) as f32);
+    Vec::push(out_in, (u) as f32);
+    Vec::push(out_in, (b) as f32);
+    Vec::push(out_in, (j) as f32);
+    Vec::push(out_in, (h) as f32);
+    (result) as f32
+}
+
+fn eq_80(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let n: f64 = 1.0 + rf ( ) * 2.0;
+    let u: f64 = 1.0 + rf ( ) * 2.0;
+    let b: f64 = 1.0 + rf ( ) * 2.0;
+    let k: f64 = 1.0 + rf ( ) * 2.0;
+    let t: f64 = 1.0 + rf ( ) * 2.0;
+    let denominator: f64 = m_exp ( u * b / ( k * t ) ) + m_exp ( (0.0 - u) * b / ( k * t ) );
+    let result: f64 = n / denominator;
+    Vec::push(out_in, (n) as f32);
+    Vec::push(out_in, (u) as f32);
+    Vec::push(out_in, (b) as f32);
+    Vec::push(out_in, (k) as f32);
+    Vec::push(out_in, (t) as f32);
+    (result) as f32
+}
+
+fn eq_81(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let n: f64 = 1.0 + rf ( ) * 4.0;
+    let u: f64 = 1.0 + rf ( ) * 4.0;
+    let b: f64 = 1.0 + rf ( ) * 4.0;
+    let k: f64 = 1.0 + rf ( ) * 4.0;
+    let t: f64 = 1.0 + rf ( ) * 4.0;
+    let tmp: f64 = u * b / ( k * t );
+    let result: f64 = n * u * m_tanh ( tmp );
+    Vec::push(out_in, (n) as f32);
+    Vec::push(out_in, (u) as f32);
+    Vec::push(out_in, (b) as f32);
+    Vec::push(out_in, (k) as f32);
+    Vec::push(out_in, (t) as f32);
+    (result) as f32
+}
+
+fn eq_82(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let u: f64 = 1.0 + rf ( ) * 2.0;
+    let b: f64 = 1.0 + rf ( ) * 2.0;
+    let k: f64 = 1.0 + rf ( ) * 2.0;
+    let t: f64 = 1.0 + rf ( ) * 2.0;
+    let alpha: f64 = 1.0 + rf ( ) * 2.0;
+    let m: f64 = 1.0 + rf ( ) * 2.0;
+    let eps: f64 = 1.0 + rf ( ) * 2.0;
+    let c: f64 = 1.0 + rf ( ) * 2.0;
+    let term1: f64 = u * b / ( k * t );
+    let term2: f64 = u * alpha * m / ( eps * c * c * k * t );
+    let result: f64 = term1 + term2;
+    Vec::push(out_in, (u) as f32);
+    Vec::push(out_in, (b) as f32);
+    Vec::push(out_in, (k) as f32);
+    Vec::push(out_in, (t) as f32);
+    Vec::push(out_in, (alpha) as f32);
+    Vec::push(out_in, (m) as f32);
+    Vec::push(out_in, (eps) as f32);
+    Vec::push(out_in, (c) as f32);
+    (result) as f32
+}
+
+fn eq_83(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let u: f64 = 1.0 + rf ( ) * 4.0;
+    let x: f64 = 1.0 + rf ( ) * 4.0;
+    let b: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = u * ( 1.0 + x ) * b;
+    Vec::push(out_in, (u) as f32);
+    Vec::push(out_in, (x) as f32);
+    Vec::push(out_in, (b) as f32);
+    (result) as f32
+}
+
+fn eq_84(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let y: f64 = 1.0 + rf ( ) * 4.0;
+    let a: f64 = 1.0 + rf ( ) * 4.0;
+    let x: f64 = 1.0 + rf ( ) * 4.0;
+    let d: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = y * a * x / d;
+    Vec::push(out_in, (y) as f32);
+    Vec::push(out_in, (a) as f32);
+    Vec::push(out_in, (x) as f32);
+    Vec::push(out_in, (d) as f32);
+    (result) as f32
+}
+
+fn eq_85(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let y: f64 = 1.0 + rf ( ) * 4.0;
+    let sigma: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = y / ( 2.0 * ( 1.0 + sigma ) );
+    Vec::push(out_in, (y) as f32);
+    Vec::push(out_in, (sigma) as f32);
+    (result) as f32
+}
+
+fn eq_86(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let h: f64 = 1.0 + rf ( ) * 4.0;
+    let omega: f64 = 1.0 + rf ( ) * 2.0;
+    let k: f64 = 1.0 + rf ( ) * 2.0;
+    let t: f64 = 1.0 + rf ( ) * 2.0;
+    let result: f64 = 1.0 / ( m_exp ( h * omega / ( k * t ) ) - 1.0 );
+    Vec::push(out_in, (h) as f32);
+    Vec::push(out_in, (omega) as f32);
+    Vec::push(out_in, (k) as f32);
+    Vec::push(out_in, (t) as f32);
+    (result) as f32
+}
+
+fn eq_87(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let h: f64 = 1.0 + rf ( ) * 4.0;
+    let omega: f64 = 1.0 + rf ( ) * 4.0;
+    let k: f64 = 1.0 + rf ( ) * 4.0;
+    let t: f64 = 1.0 + rf ( ) * 4.0;
+    let numerator: f64 = h * omega;
+    let denominator: f64 = m_exp ( h * omega / ( k * t ) ) - 1.0;
+    let result: f64 = numerator / denominator;
+    Vec::push(out_in, (h) as f32);
+    Vec::push(out_in, (omega) as f32);
+    Vec::push(out_in, (k) as f32);
+    Vec::push(out_in, (t) as f32);
+    (result) as f32
+}
+
+fn eq_88(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let u: f64 = 1.0 + rf ( ) * 4.0;
+    let b: f64 = 1.0 + rf ( ) * 4.0;
+    let h: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = 2.0 * u * b / h;
+    Vec::push(out_in, (u) as f32);
+    Vec::push(out_in, (b) as f32);
+    Vec::push(out_in, (h) as f32);
+    (result) as f32
+}
+
+fn eq_89(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let e: f64 = 1.0 + rf ( ) * 1.0;
+    let t: f64 = 1.0 + rf ( ) * 1.0;
+    let h: f64 = 1.0 + rf ( ) * 3.0;
+    let tmp: f64 = m_sin ( e * t / h );
+    let result: f64 = tmp * tmp;
+    Vec::push(out_in, (e) as f32);
+    Vec::push(out_in, (t) as f32);
+    Vec::push(out_in, (h) as f32);
+    (result) as f32
+}
+
+fn eq_90(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let p: f64 = 1.0 + rf ( ) * 2.0;
+    let e: f64 = 1.0 + rf ( ) * 2.0;
+    let t: f64 = 1.0 + rf ( ) * 2.0;
+    let h: f64 = 1.0 + rf ( ) * 2.0;
+    let w: f64 = 1.0 + rf ( ) * 4.0;
+    let w0: f64 = 1.0 + rf ( ) * 4.0;
+    let term: f64 = ( w - w0 ) * t / 2.0;
+    let sinTerm: f64 = m_sin ( term );
+    let result: f64 = ( p * e * t / h ) * ( sinTerm * sinTerm / ( term * term ) );
+    Vec::push(out_in, (p) as f32);
+    Vec::push(out_in, (e) as f32);
+    Vec::push(out_in, (t) as f32);
+    Vec::push(out_in, (h) as f32);
+    Vec::push(out_in, (w) as f32);
+    Vec::push(out_in, (w0) as f32);
+    (result) as f32
+}
+
+fn eq_91(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let u: f64 = 1.0 + rf ( ) * 4.0;
+    let bx: f64 = 1.0 + rf ( ) * 4.0;
+    let by: f64 = 1.0 + rf ( ) * 4.0;
+    let bz: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = u * m_sqrt ( bx * bx + by * by + bz * bz );
+    Vec::push(out_in, (u) as f32);
+    Vec::push(out_in, (bx) as f32);
+    Vec::push(out_in, (by) as f32);
+    Vec::push(out_in, (bz) as f32);
+    (result) as f32
+}
+
+fn eq_92(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let n: f64 = 1.0 + rf ( ) * 4.0;
+    let h: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = n * h;
+    Vec::push(out_in, (n) as f32);
+    Vec::push(out_in, (h) as f32);
+    (result) as f32
+}
+
+fn eq_93(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let e: f64 = 1.0 + rf ( ) * 4.0;
+    let d: f64 = 1.0 + rf ( ) * 4.0;
+    let k: f64 = 1.0 + rf ( ) * 4.0;
+    let h: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = 2.0 * e * d * d * k / h;
+    Vec::push(out_in, (e) as f32);
+    Vec::push(out_in, (d) as f32);
+    Vec::push(out_in, (k) as f32);
+    Vec::push(out_in, (h) as f32);
+    (result) as f32
+}
+
+fn eq_94(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let l: f64 = 1.0 + rf ( ) * 4.0;
+    let q: f64 = 1.0 + rf ( ) * 1.0;
+    let v: f64 = 1.0 + rf ( ) * 1.0;
+    let k: f64 = 1.0 + rf ( ) * 1.0;
+    let t: f64 = 1.0 + rf ( ) * 1.0;
+    let result: f64 = l * ( m_exp ( q * v / ( k * t ) ) - 1.0 );
+    Vec::push(out_in, (l) as f32);
+    Vec::push(out_in, (q) as f32);
+    Vec::push(out_in, (v) as f32);
+    Vec::push(out_in, (k) as f32);
+    Vec::push(out_in, (t) as f32);
+    (result) as f32
+}
+
+fn eq_95(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let u: f64 = 1.0 + rf ( ) * 4.0;
+    let k: f64 = 1.0 + rf ( ) * 4.0;
+    let d: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = 2.0 * u * ( 1.0 - m_cos ( k * d ) );
+    Vec::push(out_in, (u) as f32);
+    Vec::push(out_in, (k) as f32);
+    Vec::push(out_in, (d) as f32);
+    (result) as f32
+}
+
+fn eq_96(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let h: f64 = 1.0 + rf ( ) * 4.0;
+    let e: f64 = 1.0 + rf ( ) * 4.0;
+    let d: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = h * h / ( 2.0 * e * d * d );
+    Vec::push(out_in, (h) as f32);
+    Vec::push(out_in, (e) as f32);
+    Vec::push(out_in, (d) as f32);
+    (result) as f32
+}
+
+fn eq_97(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let alpha: f64 = 1.0 + rf ( ) * 4.0;
+    let n: f64 = 1.0 + rf ( ) * 4.0;
+    let d: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = 2.0 * PI64 * alpha / ( n * d );
+    Vec::push(out_in, (alpha) as f32);
+    Vec::push(out_in, (n) as f32);
+    Vec::push(out_in, (d) as f32);
+    (result) as f32
+}
+
+fn eq_98(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let beta: f64 = 1.0 + rf ( ) * 4.0;
+    let alpha: f64 = 1.0 + rf ( ) * 4.0;
+    let theta: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = beta * ( 1.0 + alpha * m_cos ( theta ) );
+    Vec::push(out_in, (beta) as f32);
+    Vec::push(out_in, (alpha) as f32);
+    Vec::push(out_in, (theta) as f32);
+    (result) as f32
+}
+
+fn eq_99(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let m: f64 = 1.0 + rf ( ) * 4.0;
+    let q: f64 = 1.0 + rf ( ) * 4.0;
+    let eps: f64 = 1.0 + rf ( ) * 4.0;
+    let h: f64 = 1.0 + rf ( ) * 4.0;
+    let n: f64 = 1.0 + rf ( ) * 4.0;
+    let term: f64 = 4.0 * PI64 * eps;
+    let denominator: f64 = 2.0 * term * term * h * h;
+    let result: f64 = (0.0 - m) * q * q * q * q / denominator * ( 1.0 / ( n * n ) );
+    Vec::push(out_in, (m) as f32);
+    Vec::push(out_in, (q) as f32);
+    Vec::push(out_in, (eps) as f32);
+    Vec::push(out_in, (h) as f32);
+    Vec::push(out_in, (n) as f32);
+    (result) as f32
+}
+
+fn eq_100(out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    let p: f64 = 1.0 + rf ( ) * 4.0;
+    let q: f64 = 1.0 + rf ( ) * 4.0;
+    let a: f64 = 1.0 + rf ( ) * 4.0;
+    let m: f64 = 1.0 + rf ( ) * 4.0;
+    let result: f64 = (0.0 - p) * q * a / m;
+    Vec::push(out_in, (p) as f32);
+    Vec::push(out_in, (q) as f32);
+    Vec::push(out_in, (a) as f32);
+    Vec::push(out_in, (m) as f32);
+    (result) as f32
+}
+
+pub fn feynman_labels(id: usize) -> Vec<String> {
+    match(id) {
+        1 => Vec::from_array([String::from("Theta")]),
+        2 => Vec::from_array([String::from("Theta"), String::from("Sigma")]),
+        3 => Vec::from_array([String::from("Theta"), String::from("Theta1"), String::from("Sigma")]),
+        4 => Vec::from_array([String::from("x1"), String::from("x2"), String::from("y1"), String::from("y2")]),
+        5 => Vec::from_array([String::from("G"), String::from("m1"), String::from("m2"), String::from("x1"), String::from("x2"), String::from("y1"), String::from("y2"), String::from("z1"), String::from("z2")]),
+        6 => Vec::from_array([String::from("m0"), String::from("v"), String::from("c")]),
+        7 => Vec::from_array([String::from("x1"), String::from("x2"), String::from("x3"), String::from("y1"), String::from("y2"), String::from("y3")]),
+        8 => Vec::from_array([String::from("Mu"), String::from("N")]),
+        9 => Vec::from_array([String::from("m"), String::from("v"), String::from("u"), String::from("w")]),
+        10 => Vec::from_array([String::from("q1"), String::from("q2"), String::from("r"), String::from("Eps")]),
+        11 => Vec::from_array([String::from("q1"), String::from("r"), String::from("Eps")]),
+        12 => Vec::from_array([String::from("q2"), String::from("E")]),
+        13 => Vec::from_array([String::from("q"), String::from("Ef"), String::from("B"), String::from("v"), String::from("Theta")]),
+        14 => Vec::from_array([String::from("G"), String::from("m1"), String::from("m2"), String::from("r1"), String::from("r2")]),
+        15 => Vec::from_array([String::from("m"), String::from("g"), String::from("z")]),
+        16 => Vec::from_array([String::from("k"), String::from("x")]),
+        17 => Vec::from_array([String::from("x"), String::from("u"), String::from("c"), String::from("t")]),
+        18 => Vec::from_array([String::from("t"), String::from("u"), String::from("c"), String::from("x")]),
+        19 => Vec::from_array([String::from("m"), String::from("v"), String::from("c")]),
+        20 => Vec::from_array([String::from("u"), String::from("v"), String::from("c")]),
+        21 => Vec::from_array([String::from("m1"), String::from("m2"), String::from("r1"), String::from("r2")]),
+        22 => Vec::from_array([String::from("r"), String::from("f"), String::from("Theta")]),
+        23 => Vec::from_array([String::from("m"), String::from("r"), String::from("v"), String::from("Theta")]),
+        24 => Vec::from_array([String::from("m"), String::from("w"), String::from("w1"), String::from("x")]),
+        25 => Vec::from_array([String::from("q"), String::from("c")]),
+        26 => Vec::from_array([String::from("n"), String::from("Theta")]),
+        27 => Vec::from_array([String::from("n"), String::from("d1"), String::from("d2")]),
+        28 => Vec::from_array([String::from("w"), String::from("c")]),
+        29 => Vec::from_array([String::from("x1"), String::from("x2"), String::from("Theta1"), String::from("Theta2")]),
+        30 => Vec::from_array([String::from("L"), String::from("n"), String::from("Theta")]),
+        31 => Vec::from_array([String::from("Lambda"), String::from("n"), String::from("d")]),
+        32 => Vec::from_array([String::from("q"), String::from("a"), String::from("Eps"), String::from("c")]),
+        33 => Vec::from_array([String::from("Eps"), String::from("c"), String::from("E"), String::from("r"), String::from("w"), String::from("w1")]),
+        34 => Vec::from_array([String::from("q"), String::from("v"), String::from("B"), String::from("p")]),
+        35 => Vec::from_array([String::from("w"), String::from("v"), String::from("c")]),
+        36 => Vec::from_array([String::from("v"), String::from("c"), String::from("w")]),
+        37 => Vec::from_array([String::from("h"), String::from("w")]),
+        38 => Vec::from_array([String::from("l1"), String::from("l2"), String::from("sigma")]),
+        39 => Vec::from_array([String::from("Eps"), String::from("h"), String::from("m"), String::from("q")]),
+        40 => Vec::from_array([String::from("p"), String::from("v")]),
+        41 => Vec::from_array([String::from("y"), String::from("p"), String::from("gamma")]),
+        42 => Vec::from_array([String::from("n"), String::from("k"), String::from("T"), String::from("v")]),
+        43 => Vec::from_array([String::from("n"), String::from("m"), String::from("w"), String::from("x"), String::from("k"), String::from("t")]),
+        44 => Vec::from_array([String::from("h"), String::from("w"), String::from("c"), String::from("k"), String::from("T")]),
+        45 => Vec::from_array([String::from("u"), String::from("q"), String::from("v"), String::from("d")]),
+        46 => Vec::from_array([String::from("u"), String::from("k"), String::from("t")]),
+        47 => Vec::from_array([String::from("gamma"), String::from("k"), String::from("v"), String::from("a")]),
+        48 => Vec::from_array([String::from("n"), String::from("k"), String::from("T"), String::from("v2"), String::from("v1")]),
+        49 => Vec::from_array([String::from("gamma"), String::from("pr"), String::from("p")]),
+        50 => Vec::from_array([String::from("m"), String::from("c"), String::from("v")]),
+        51 => Vec::from_array([String::from("x1"), String::from("w"), String::from("t"), String::from("a")]),
+        52 => Vec::from_array([String::from("k"), String::from("T2"), String::from("T1"), String::from("A"), String::from("d")]),
+        53 => Vec::from_array([String::from("P"), String::from("r")]),
+        54 => Vec::from_array([String::from("q"), String::from("Eps"), String::from("r")]),
+        55 => Vec::from_array([String::from("Eps"), String::from("p"), String::from("Theta"), String::from("r")]),
+        56 => Vec::from_array([String::from("Eps"), String::from("p"), String::from("z"), String::from("r"), String::from("x"), String::from("y")]),
+        57 => Vec::from_array([String::from("Eps"), String::from("p"), String::from("r"), String::from("Theta")]),
+        58 => Vec::from_array([String::from("q"), String::from("Eps"), String::from("d")]),
+        59 => Vec::from_array([String::from("Eps"), String::from("E")]),
+        60 => Vec::from_array([String::from("Sigma"), String::from("Eps"), String::from("Chi")]),
+        61 => Vec::from_array([String::from("q"), String::from("E"), String::from("m"), String::from("w0"), String::from("w")]),
+        62 => Vec::from_array([String::from("n"), String::from("p"), String::from("E"), String::from("Theta"), String::from("k"), String::from("T")]),
+        63 => Vec::from_array([String::from("n"), String::from("p"), String::from("E"), String::from("k"), String::from("T")]),
+        64 => Vec::from_array([String::from("n"), String::from("Alpha"), String::from("e"), String::from("E")]),
+        65 => Vec::from_array([String::from("n"), String::from("Alpha")]),
+        66 => Vec::from_array([String::from("Eps"), String::from("c"), String::from("l"), String::from("r")]),
+        67 => Vec::from_array([String::from("p"), String::from("v"), String::from("c")]),
+        68 => Vec::from_array([String::from("p"), String::from("v"), String::from("c")]),
+        69 => Vec::from_array([String::from("u"), String::from("B"), String::from("Theta")]),
+        70 => Vec::from_array([String::from("p"), String::from("E"), String::from("Theta")]),
+        71 => Vec::from_array([String::from("q"), String::from("Eps"), String::from("r"), String::from("v"), String::from("c")]),
+        72 => Vec::from_array([String::from("Omega"), String::from("c"), String::from("d")]),
+        73 => Vec::from_array([String::from("Eps"), String::from("c"), String::from("E")]),
+        74 => Vec::from_array([String::from("Eps"), String::from("E")]),
+        75 => Vec::from_array([String::from("q"), String::from("v"), String::from("r")]),
+        76 => Vec::from_array([String::from("q"), String::from("v"), String::from("r")]),
+        77 => Vec::from_array([String::from("g"), String::from("q"), String::from("B"), String::from("m")]),
+        78 => Vec::from_array([String::from("q"), String::from("h"), String::from("m")]),
+        79 => Vec::from_array([String::from("g"), String::from("u"), String::from("B"), String::from("J"), String::from("h")]),
+        80 => Vec::from_array([String::from("n"), String::from("u"), String::from("B"), String::from("k"), String::from("T")]),
+        81 => Vec::from_array([String::from("n"), String::from("u"), String::from("B"), String::from("k"), String::from("T")]),
+        82 => Vec::from_array([String::from("u"), String::from("B"), String::from("k"), String::from("T"), String::from("Alpha"), String::from("M"), String::from("Eps"), String::from("c")]),
+        83 => Vec::from_array([String::from("u"), String::from("x"), String::from("B")]),
+        84 => Vec::from_array([String::from("Y"), String::from("A"), String::from("x"), String::from("d")]),
+        85 => Vec::from_array([String::from("Y"), String::from("sigma")]),
+        86 => Vec::from_array([String::from("h"), String::from("Omega"), String::from("k"), String::from("T")]),
+        87 => Vec::from_array([String::from("h"), String::from("Omega"), String::from("k"), String::from("T")]),
+        88 => Vec::from_array([String::from("u"), String::from("B"), String::from("h")]),
+        89 => Vec::from_array([String::from("e"), String::from("t"), String::from("h")]),
+        90 => Vec::from_array([String::from("p"), String::from("E"), String::from("t"), String::from("h"), String::from("w"), String::from("w0")]),
+        91 => Vec::from_array([String::from("u"), String::from("Bx"), String::from("By"), String::from("Bz")]),
+        92 => Vec::from_array([String::from("n"), String::from("h")]),
+        93 => Vec::from_array([String::from("E"), String::from("d"), String::from("k"), String::from("h")]),
+        94 => Vec::from_array([String::from("l"), String::from("q"), String::from("V"), String::from("k"), String::from("T")]),
+        95 => Vec::from_array([String::from("U"), String::from("k"), String::from("d")]),
+        96 => Vec::from_array([String::from("h"), String::from("e"), String::from("d")]),
+        97 => Vec::from_array([String::from("Alpha"), String::from("n"), String::from("d")]),
+        98 => Vec::from_array([String::from("Beta"), String::from("Alpha"), String::from("Theta")]),
+        99 => Vec::from_array([String::from("m"), String::from("q"), String::from("Eps"), String::from("h"), String::from("n")]),
+        100 => Vec::from_array([String::from("p"), String::from("q"), String::from("A"), String::from("m")]),
+        _ => Vec::from_array([String::from("x")])
+    }
+}
+
+pub fn feynman_sample(id: usize, out_in: &mut Vec<f32>) -> f32 / {Rng} {
+    match(id) {
+        1 => eq_1(out_in),
+        2 => eq_2(out_in),
+        3 => eq_3(out_in),
+        4 => eq_4(out_in),
+        5 => eq_5(out_in),
+        6 => eq_6(out_in),
+        7 => eq_7(out_in),
+        8 => eq_8(out_in),
+        9 => eq_9(out_in),
+        10 => eq_10(out_in),
+        11 => eq_11(out_in),
+        12 => eq_12(out_in),
+        13 => eq_13(out_in),
+        14 => eq_14(out_in),
+        15 => eq_15(out_in),
+        16 => eq_16(out_in),
+        17 => eq_17(out_in),
+        18 => eq_18(out_in),
+        19 => eq_19(out_in),
+        20 => eq_20(out_in),
+        21 => eq_21(out_in),
+        22 => eq_22(out_in),
+        23 => eq_23(out_in),
+        24 => eq_24(out_in),
+        25 => eq_25(out_in),
+        26 => eq_26(out_in),
+        27 => eq_27(out_in),
+        28 => eq_28(out_in),
+        29 => eq_29(out_in),
+        30 => eq_30(out_in),
+        31 => eq_31(out_in),
+        32 => eq_32(out_in),
+        33 => eq_33(out_in),
+        34 => eq_34(out_in),
+        35 => eq_35(out_in),
+        36 => eq_36(out_in),
+        37 => eq_37(out_in),
+        38 => eq_38(out_in),
+        39 => eq_39(out_in),
+        40 => eq_40(out_in),
+        41 => eq_41(out_in),
+        42 => eq_42(out_in),
+        43 => eq_43(out_in),
+        44 => eq_44(out_in),
+        45 => eq_45(out_in),
+        46 => eq_46(out_in),
+        47 => eq_47(out_in),
+        48 => eq_48(out_in),
+        49 => eq_49(out_in),
+        50 => eq_50(out_in),
+        51 => eq_51(out_in),
+        52 => eq_52(out_in),
+        53 => eq_53(out_in),
+        54 => eq_54(out_in),
+        55 => eq_55(out_in),
+        56 => eq_56(out_in),
+        57 => eq_57(out_in),
+        58 => eq_58(out_in),
+        59 => eq_59(out_in),
+        60 => eq_60(out_in),
+        61 => eq_61(out_in),
+        62 => eq_62(out_in),
+        63 => eq_63(out_in),
+        64 => eq_64(out_in),
+        65 => eq_65(out_in),
+        66 => eq_66(out_in),
+        67 => eq_67(out_in),
+        68 => eq_68(out_in),
+        69 => eq_69(out_in),
+        70 => eq_70(out_in),
+        71 => eq_71(out_in),
+        72 => eq_72(out_in),
+        73 => eq_73(out_in),
+        74 => eq_74(out_in),
+        75 => eq_75(out_in),
+        76 => eq_76(out_in),
+        77 => eq_77(out_in),
+        78 => eq_78(out_in),
+        79 => eq_79(out_in),
+        80 => eq_80(out_in),
+        81 => eq_81(out_in),
+        82 => eq_82(out_in),
+        83 => eq_83(out_in),
+        84 => eq_84(out_in),
+        85 => eq_85(out_in),
+        86 => eq_86(out_in),
+        87 => eq_87(out_in),
+        88 => eq_88(out_in),
+        89 => eq_89(out_in),
+        90 => eq_90(out_in),
+        91 => eq_91(out_in),
+        92 => eq_92(out_in),
+        93 => eq_93(out_in),
+        94 => eq_94(out_in),
+        95 => eq_95(out_in),
+        96 => eq_96(out_in),
+        97 => eq_97(out_in),
+        98 => eq_98(out_in),
+        99 => eq_99(out_in),
+        100 => eq_100(out_in),
+        _ => eq_1(out_in)
+    }
+}

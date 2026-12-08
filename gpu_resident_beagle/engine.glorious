@@ -1,0 +1,1132 @@
+// 100% GPU-Resident BEAGLE Evolution Engine (`engine`):
+//   - Entire colony (init, scoring, Front 0 reduction, layer counting, partner packing, reproduction) lives in VRAM!
+//   - Zero O(N) CPU loops and zero full-colony PCIe transfers per generation (~2 KB–200 KB/gen vs ~2.1 GB/gen)
+//   - Exact BEAGLE semantics: 1-per-length Front 0, 100-sample microcosm layers (decay=1.5), 4096-sample
+//     elite crossover pool, Running-Average Top-16 HOF + 20-gen injection, Fresh 4096-pt Adaptive Learning,
+//     double-precision linear regression + 128-pt 0.1% validation, ResetAfterBirths, TUI + ESC pause menu.
+
+use std::vec::{Vec};
+use std::host::{Console, Clock, FileRead, FileWrite, FileChange, print, println, monotonic, now, make_dir, write_text};
+use crate::vm::{
+    MAX_SCRIPT_LEN, MAX_SCORE, OP_ADD, OP_MUL,
+    cmd_only, cmd_const, is_valid_f64, eval_commands_f64, fmt_f64, format_genome_inline, format_genome_latex
+};
+use crate::genome::{
+    Rng, OpTable, build_op_table, free_vec,
+    with_rng, next_u64, splitmix_step, rng_usize
+};
+use crate::gpu::{
+    NONE_U32, MICROCOSM_N, PARTNER_SAMPLES_N, TOTAL_SAMPLES_N,
+    u32_to_i32_bits,
+    GpuColonyPool, ReduceOut,
+    open_gpu_colony_pool, close_gpu_colony_pool, pool_total_orgs, pool_total_cmds,
+    gpu_init_colony, gpu_score_colony, gpu_reduce_front, gpu_extract_pair, gpu_inject_hof,
+    gpu_sample_meta, gpu_count_layers, gpu_prepare_partners, gpu_reproduce
+};
+use crate::problems::{ProblemSpec, sample_experiments};
+use crate::tui::{
+    TermGuard, tui_enter, tui_pause_raw, tui_resume_raw, tui_leave, tui_drain_input, tui_poll_key, tui_read_line,
+    ansi_init, ansi_exit, ansi_show_cursor, ansi_hide_cursor, render_dashboard
+};
+
+const DECAY_FACTOR: f64 = 1.5;
+const CROSSOVER_LAYER_MAX: usize = 3;
+const ADAPT_SAMPLE_SIZE: usize = 4096;
+const HOF_CAP: usize = 16;
+
+pub struct BestGenome {
+    pub cmds: Vec<u64>,
+    pub score: i32,
+    pub recalc_count: usize,
+    pub birth_found: usize,
+    pub time_ms: i64,
+    pub verified: Bool
+}
+
+pub struct RunConfig {
+    pub stop_after_births: usize,
+    pub stop_after_sec: usize,
+    pub max_generations: usize,
+    pub reset_after_births: usize,
+    pub log_every_sec: usize,
+    pub seed: u64,
+    pub gpus: Vec<i32>,
+    pub interactive: Bool,
+    pub quiet: Bool,
+    pub no_early_stop: Bool,
+    pub log_dir: String
+}
+
+fn push_2d(out: &mut String, v: i64) {
+    let x = if(v < 0) { 0 } else { v };
+    when(x < 10) { out.push_str("0") };
+    out.push_str(x.to_string().as_str())
+}
+
+pub fn format_epoch_timestamp(epoch_sec: i64, sep: &str) -> String {
+    let secs = if(epoch_sec < 0) { 0 } else { epoch_sec };
+    let z = secs / 86400 + 719468;
+    let rem = secs % 86400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let era = (if(z >= 0) { z } else { z - 146096 }) / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y0 = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if(mp < 10) { mp + 3 } else { mp - 9 };
+    let y = if(m <= 2) { y0 + 1 } else { y0 };
+    let mut out = y.to_string();
+    out.push_str("-"); push_2d(&mut out, m);
+    out.push_str("-"); push_2d(&mut out, d);
+    out.push_str(sep);
+    if(sep == "-") {
+        push_2d(&mut out, hh); out.push_str("-"); push_2d(&mut out, mm); out.push_str("-"); push_2d(&mut out, ss)
+    } else {
+        push_2d(&mut out, hh); out.push_str(":"); push_2d(&mut out, mm); out.push_str(":"); push_2d(&mut out, ss);
+        out.push_str(" UTC")
+    };
+    out
+}
+
+pub fn format_duration_hms(ms: i64) -> String {
+    let s0 = if(ms < 0) { 0 } else { ms / 1000 };
+    let h = s0 / 3600;
+    let m = (s0 % 3600) / 60;
+    let s = s0 % 60;
+    let mut out = String::new();
+    push_2d(&mut out, h); out.push_str(":");
+    push_2d(&mut out, m); out.push_str(":");
+    push_2d(&mut out, s);
+    out
+}
+
+struct Elite {
+    cmds: Vec<u64>,
+    sum_score: f64,
+    recalc_count: usize,
+    avg_score: i32
+}
+
+pub effect Notify {
+    [1, 1] on_log(msg: String) -> ()
+}
+
+// ---------------------------------------------------------------- O(100) CPU Pareto Merge & Layer Construction
+
+#[inline(always)]
+fn estimate_layer_cpu(len: usize, score: i32, layer_cuts: &Vec<[i32; 101]>) -> usize {
+    let nl = layer_cuts.len();
+    let mut l = 0usize;
+    while({ l < nl }) {
+        if(score > layer_cuts[l][len]) { return(l, @estimate_layer_cpu) };
+        l = l + 1
+    };
+    if(nl > 0) { nl - 1 } else { 0 }
+}
+
+fn build_layers_from_samples(
+    samples: &Vec<Vec<u32>>,
+    dev_front_idxs: &Vec<Vec<u32>>
+) -> Vec<[i32; 101]> {
+    let ng = samples.len();
+    let mut m_len = [0usize; 100];
+    let mut m_sc = [0i32; 100];
+    let mut m_done = [false; 100];
+    let mut got = 0usize;
+
+    // Interleave across GPUs to collect up to 100 non-Front-0 microcosm organisms
+    let mut k = 0usize;
+    while({ got < MICROCOSM_N and { k < TOTAL_SAMPLES_N } }) {
+        for_n(ng) { g =>
+            let s = &samples[g];
+            when(got < MICROCOSM_N and { k * 3 + 2 < s.len() }) {
+                let idx = s[k * 3];
+                let len = s[k * 3 + 1] as usize;
+                let sc = u32_to_i32_bits(s[k * 3 + 2]);
+                when(len > 0 and { len <= MAX_SCRIPT_LEN } and { dev_front_idxs[g][len] != idx }) {
+                    m_len[got] = len; m_sc[got] = sc; got = got + 1
+                }
+            }
+        };
+        k = k + 1
+    };
+
+    let neg_inf = -2147483647i32;
+    let mut layer_cuts: Vec<[i32; 101]> = Vec::new();
+    let mut rem = got;
+    while({ rem > 0 and { layer_cuts.len() < 32 } }) {
+        let mut best_l = [neg_inf; 101];
+        let mut j = 0usize;
+        while({ j < got }) {
+            when(not(m_done[j]) and { m_sc[j] > best_l[m_len[j]] }) { best_l[m_len[j]] = m_sc[j] };
+            j = j + 1
+        };
+        let mut cut = [neg_inf; 101];
+        let mut run = neg_inf;
+        let mut l = 1usize;
+        while({ l <= MAX_SCRIPT_LEN }) {
+            when(best_l[l] > run) { run = best_l[l] };
+            cut[l] = run;
+            l = l + 1
+        };
+        let mut peeled = 0usize;
+        j = 0;
+        while({ j < got }) {
+            when(not(m_done[j])) {
+                let ll = m_len[j];
+                let prev = if(ll > 1) { cut[ll - 1] } else { neg_inf };
+                when(m_sc[j] == best_l[ll] and { m_sc[j] > prev }) {
+                    m_done[j] = true; peeled = peeled + 1
+                }
+            };
+            j = j + 1
+        };
+        Vec::push(&mut layer_cuts, cut);
+        if(peeled == 0) { rem = 0 } else { rem = rem - peeled }
+    };
+    when(layer_cuts.len() == 0) { Vec::push(&mut layer_cuts, [neg_inf; 101]) };
+    layer_cuts
+}
+
+// ---------------------------------------------------------------- CPU Exact Scoring, Regression & Validation
+
+fn abs_f64(x: f64) -> f64 { if(x >= 0.0) { x } else { 0.0 - x } }
+
+fn score_script_cpu(cmds: &Vec<u64>, inputs: &Vec<f32>, targets: &Vec<f32>, n_inputs: usize, n_exps: usize, use_corr: Bool) -> i32 {
+    when(cmds.len() == 0 or { n_exps == 0 }) { return((0i32 - MAX_SCORE) * (n_exps as i32), @score_script_cpu) };
+    if(use_corr) {
+        let mut xs: Vec<f64> = Vec::with_capacity(n_exps);
+        let mut ys: Vec<f64> = Vec::with_capacity(n_exps);
+        let (mut sx, mut sy) = (0.0, 0.0);
+        let (mut vc, mut inv_m) = (0usize, 0usize);
+        for_n(n_exps) { i =>
+            let ox = eval_commands_f64(inputs, i * n_inputs, cmds, 0, cmds.len());
+            let oy = targets[i] as f64;
+            let (ov, tv) = (is_valid_f64(ox), is_valid_f64(oy));
+            if(ov and { tv }) {
+                Vec::push(&mut xs, ox); Vec::push(&mut ys, oy);
+                sx = sx + ox; sy = sy + oy; vc = vc + 1
+            } else when(not(ov) and { not(tv) }) {
+                inv_m = inv_m + 1
+            }
+        };
+        let mism = (n_exps as i32) - (vc as i32) - (inv_m as i32);
+        when(vc < 2) { free_vec(&mut xs); free_vec(&mut ys); return(0i32 - MAX_SCORE * (mism - (inv_m as i32)), @score_script_cpu) };
+        let (mx, my) = (sx / f64(int(vc)), sy / f64(int(vc)));
+        let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
+        for_n(vc) { i =>
+            let dx = xs[i] - mx; let dy = ys[i] - my;
+            sxy = sxy + dx * dy; sxx = sxx + dx * dx; syy = syy + dy * dy
+        };
+        if(is_valid_f64(sxy) and { is_valid_f64(sxx) } and { is_valid_f64(syy) }) {
+            let u_raw = if(sxx > 0.0 and { syy > 0.0 }) {
+                let sl = sxy / sxx;
+                let mut sse = 0.0;
+                for_n(vc) { i => let r = (ys[i] - my) - sl * (xs[i] - mx); sse = sse + r * r };
+                sse / syy
+            } else { 1.0 };
+            free_vec(&mut xs); free_vec(&mut ys);
+            let u = if(is_valid_f64(u_raw)) { if(u_raw > 1.0) { 1.0 } else if(u_raw < 0.0) { 0.0 } else { u_raw } } else { 1.0 };
+            let delta = u * (4.0 - u * (6.0 - u * (4.0 - u)));
+            let max_v = MAX_SCORE * (vc as i32);
+            let def_i = int(f64(int(MAX_SCORE)) * f64(int(vc)) * delta + 0.5) as i32;
+            let def_c = if(def_i < 0i32) { 0i32 } else if(def_i > max_v) { max_v } else { def_i };
+            (max_v - def_c) - MAX_SCORE * (mism - (inv_m as i32))
+        } else {
+            free_vec(&mut xs); free_vec(&mut ys);
+            (0i32 - MAX_SCORE) * (n_exps as i32)
+        }
+    } else {
+        let mut total = 0i32;
+        for_n(n_exps) { i =>
+            let ox = eval_commands_f64(inputs, i * n_inputs, cmds, 0, cmds.len());
+            let oy = targets[i] as f64;
+            let (ov, tv) = (is_valid_f64(ox), is_valid_f64(oy));
+            let s = if(ov and { tv }) {
+                let (ao, at) = (abs_f64(ox), abs_f64(oy));
+                let (sm, bg) = if(ao < at) { (ao, at) } else { (at, ao) };
+                let ratio = if(bg == 0.0) { 1.0 } else { sm / bg };
+                let pen = if(ox * oy < 0.0) { 90909.0 } else { 0.0 };
+                let r = int(1000000.0 * ratio + 0.5 - pen) as i32;
+                if(r > MAX_SCORE) { MAX_SCORE } else { r }
+            } else if(ov != tv) { 0i32 - MAX_SCORE } else { MAX_SCORE };
+            total = total + s
+        };
+        total
+    }
+}
+
+fn append_affine_cmds(base: &Vec<u64>, scale: f64, offset: f64, mean_x: f64) -> Vec<u64> {
+    let mut out = clone(base);
+    when(abs_f64(scale - 1.0) > 0.00005 and { is_valid_f64(scale) }) {
+        Vec::push(&mut out, cmd_const(scale as f32));
+        Vec::push(&mut out, cmd_only(OP_MUL))
+    };
+    let am = abs_f64(mean_x);
+    let rel_off = if(am > 0.0) { abs_f64(offset) / am } else { abs_f64(offset) };
+    when(rel_off > 0.00005 and { is_valid_f64(offset) }) {
+        Vec::push(&mut out, cmd_const(offset as f32));
+        Vec::push(&mut out, cmd_only(OP_ADD))
+    };
+    out
+}
+
+fn fit_linear_regression_full(cmds: &Vec<u64>, inputs: &Vec<f32>, targets: &Vec<f32>, n_inputs: usize, n_exps: usize) -> (f64, f64, f64) {
+    let mut xs: Vec<f64> = Vec::with_capacity(n_exps);
+    let mut ys: Vec<f64> = Vec::with_capacity(n_exps);
+    let (mut sx, mut sy) = (0.0, 0.0);
+    for_n(n_exps) { i =>
+        let ox = eval_commands_f64(inputs, i * n_inputs, cmds, 0, cmds.len());
+        let oy = targets[i] as f64;
+        when(is_valid_f64(ox) and { is_valid_f64(oy) }) {
+            Vec::push(&mut xs, ox); Vec::push(&mut ys, oy);
+            sx = sx + ox; sy = sy + oy
+        }
+    };
+    let m = xs.len();
+    when(m < 2) { free_vec(&mut xs); free_vec(&mut ys); return((1.0, 0.0, 1.0), @fit_linear_regression_full) };
+    let (mx, my) = (sx / f64(int(m)), sy / f64(int(m)));
+    let (mut sxy, mut sxx) = (0.0, 0.0);
+    for_n(m) { i => let dx = xs[i] - mx; let dy = ys[i] - my; sxy = sxy + dx * dy; sxx = sxx + dx * dx };
+    free_vec(&mut xs); free_vec(&mut ys);
+    if(sxx == 0.0) { (0.0, my, mx) } else { let a = sxy / sxx; (a, my - a * mx, mx) }
+}
+
+pub fn build_full_cmds(spec: &ProblemSpec, cmds: &Vec<u64>, inputs: &Vec<f32>, targets: &Vec<f32>) -> Vec<u64> {
+    if(spec.use_corr_fit and { targets.len() > 0 } and { cmds.len() > 0 }) {
+        let (scale, offset, mean_x) = fit_linear_regression_full(cmds, inputs, targets, spec.labels.len(), targets.len());
+        append_affine_cmds(cmds, scale, offset, mean_x)
+    } else { clone(cmds) }
+}
+
+pub fn validate_best_report(spec: &ProblemSpec, cmds: &Vec<u64>, seed: u64, fit_name: &str) -> (usize, usize, String) {
+    let n_val = 128usize;
+    let (mut inputs, mut targets) = with_rng(seed) { sample_experiments(spec, n_val) };
+    let ni = spec.labels.len();
+    let mut passed = 0usize;
+    let mut rep = String::with_capacity(8192);
+    for_n(n_val) { i =>
+        rep.push_str("IN: ");
+        for_n(ni) { j =>
+            rep.push_str(spec.labels[j].as_str());
+            rep.push_str("=");
+            rep.push_str(fmt_f64(inputs[i * ni + j] as f64).as_str());
+            rep.push_str("; ")
+        };
+        let pred = eval_commands_f64(&inputs, i * ni, cmds, 0, cmds.len());
+        let tgt = targets[i] as f64;
+        let pv = is_valid_f64(pred);
+        let tv = is_valid_f64(tgt);
+        let pred_s = if(pv) { fmt_f64(pred) } else { String::from("NaN") };
+        let tgt_s = if(tv) { fmt_f64(tgt) } else { String::from("NaN") };
+        rep.push_str("OUT: "); rep.push_str(pred_s.as_str());
+        rep.push_str(" (model) vs. "); rep.push_str(tgt_s.as_str()); rep.push_str(" (target)");
+        if(pv and { tv }) {
+            let err = if(abs_f64(tgt) < 0.00005 and { abs_f64(pred) < 0.00005 }) { 0.0 }
+                else { abs_f64(pred / tgt - 1.0) };
+            if(err <= 0.001) { passed = passed + 1 }
+            else { rep.push_str(" <- ERROR: Tolerance of 1/10 of 1% exceeded ("); rep.push_str(fmt_f64(err).as_str()); rep.push_str(")!") }
+        } else if(not(pv) and { not(tv) }) {
+            passed = passed + 1
+        } else {
+            rep.push_str(" <- ERROR: Valid/Invalid mismatch!")
+        };
+        rep.push_str("\n")
+    };
+    rep.push_str("\n");
+    let vtag = if(passed == n_val) { "Model Validated" } else { "Model NOT Validated" };
+    rep.push_str(str_cat((
+        spec.name.as_str(), "-", fit_name, " ", vtag,
+        " to Tolerance of 1/10 of 1% using ", n_val, " new data points (~25% of ", spec.experiments_per_gen, " experiments)\n"
+    )).as_str());
+    free_vec(&mut inputs); free_vec(&mut targets);
+    (passed, n_val, rep)
+}
+
+pub fn validate_best(spec: &ProblemSpec, cmds: &Vec<u64>, seed: u64) -> (usize, usize) {
+    let n_val = 128usize;
+    let (mut inputs, mut targets) = with_rng(seed) { sample_experiments(spec, n_val) };
+    let ni = spec.labels.len();
+    let mut passed = 0usize;
+    for_n(n_val) { i =>
+        let pred = eval_commands_f64(&inputs, i * ni, cmds, 0, cmds.len());
+        let tgt = targets[i] as f64;
+        let pv = is_valid_f64(pred);
+        let tv = is_valid_f64(tgt);
+        if(pv and { tv }) {
+            let err = if(abs_f64(tgt) < 0.00005 and { abs_f64(pred) < 0.00005 }) { 0.0 }
+                else { abs_f64(pred / tgt - 1.0) };
+            when(err <= 0.001) { passed = passed + 1 }
+        } else when(not(pv) and { not(tv) }) {
+            passed = passed + 1
+        }
+    };
+    free_vec(&mut inputs); free_vec(&mut targets);
+    (passed, n_val)
+}
+
+fn try_verify_fresh(spec: &ProblemSpec, raw_cmds: &Vec<u64>, seed: u64) -> (Bool, usize, Vec<u64>) {
+    when(raw_cmds.len() == 0) { return((false, 0, Vec::new()), @try_verify_fresh) };
+    let (mut fit_in, mut fit_tgt) = with_rng(int_wrapping_add(seed, 1111111u64)) { sample_experiments(spec, spec.experiments_per_gen) };
+    let full = build_full_cmds(spec, raw_cmds, &fit_in, &fit_tgt);
+    free_vec(&mut fit_in); free_vec(&mut fit_tgt);
+    let (vp, vt) = validate_best(spec, &full, int_wrapping_add(seed, 7654321u64));
+    (vp == vt, vp, full)
+}
+
+// ---------------------------------------------------------------- Running-Average Top-16 Hall of Fame
+
+fn cmds_equal(a: &Vec<u64>, b: &Vec<u64>) -> Bool {
+    when(a.len() != b.len()) { return(false, @cmds_equal) };
+    let mut i = 0usize;
+    while({ i < a.len() }) { when(a[i] != b[i]) { return(false, @cmds_equal) }; i = i + 1 };
+    true
+}
+
+fn elite_better(a_sc: i32, a_rc: usize, a_len: usize, b_sc: i32, b_rc: usize, b_len: usize) -> Bool {
+    if(a_sc != b_sc) { a_sc > b_sc }
+    else if((a_rc > 1) != (b_rc > 1)) { a_rc > 1 }
+    else { a_len < b_len }
+}
+
+fn hof_free_all(hof: &mut Vec<Elite>) {
+    for_n(hof.len()) { i => free_vec(&mut hof[i].cmds) };
+    free_vec(hof)
+}
+
+fn hof_swap(hof: &mut Vec<Elite>, a: usize, b: usize) {
+    let ea = &hof[a];
+    let (ac, as_, ar, aa) = (clone(&ea.cmds), ea.sum_score, ea.recalc_count, ea.avg_score);
+    let eb = &hof[b];
+    let (bc, bs_, br, ba) = (clone(&eb.cmds), eb.sum_score, eb.recalc_count, eb.avg_score);
+    free_vec(&mut hof[a].cmds);
+    free_vec(&mut hof[b].cmds);
+    hof[a] = Elite { cmds: bc, sum_score: bs_, recalc_count: br, avg_score: ba };
+    hof[b] = Elite { cmds: ac, sum_score: as_, recalc_count: ar, avg_score: aa }
+}
+
+fn hof_rescore_and_sort(hof: &mut Vec<Elite>, inputs: &Vec<f32>, targets: &Vec<f32>, ni: usize, n_exps: usize, use_corr: Bool) {
+    let nh = hof.len();
+    for_n(nh) { i =>
+        let s = score_script_cpu(&hof[i].cmds, inputs, targets, ni, n_exps, use_corr);
+        let rc = hof[i].recalc_count;
+        if(rc < 32) {
+            hof[i].sum_score = hof[i].sum_score + f64(int(s));
+            hof[i].recalc_count = rc + 1;
+            hof[i].avg_score = int(hof[i].sum_score / f64(int(rc + 1))) as i32
+        } else {
+            let new_avg = (hof[i].sum_score / 32.0) * (31.0 / 32.0) + f64(int(s)) * (1.0 / 32.0);
+            hof[i].sum_score = new_avg * 32.0;
+            hof[i].recalc_count = rc + 1;
+            hof[i].avg_score = int(new_avg) as i32
+        }
+    };
+    let mut i = 1usize;
+    while({ i < nh }) {
+        let mut j = i;
+        while({ j > 0 and { elite_better(hof[j].avg_score, hof[j].recalc_count, hof[j].cmds.len(), hof[j - 1].avg_score, hof[j - 1].recalc_count, hof[j - 1].cmds.len()) } }) {
+            hof_swap(hof, j, j - 1);
+            j = j - 1
+        };
+        i = i + 1
+    }
+}
+
+fn hof_insert(hof: &mut Vec<Elite>, cmds: &Vec<u64>, sc: i32) {
+    when(cmds.len() == 0) { return((), @hof_insert) };
+    let nh = hof.len();
+    for_n(nh) { i => when(cmds_equal(&hof[i].cmds, cmds)) { return((), @hof_insert) } };
+    if(nh < HOF_CAP) {
+        Vec::push(hof, Elite { cmds: clone(cmds), sum_score: f64(int(sc)), recalc_count: 1, avg_score: sc })
+    } else {
+        let last = nh - 1;
+        if(elite_better(sc, 1, cmds.len(), hof[last].avg_score, hof[last].recalc_count, hof[last].cmds.len())) {
+            free_vec(&mut hof[last].cmds);
+            hof[last] = Elite { cmds: clone(cmds), sum_score: f64(int(sc)), recalc_count: 1, avg_score: sc }
+        } else {
+            return((), @hof_insert)
+        }
+    };
+    let mut j = hof.len() - 1;
+    while({ j > 0 and { elite_better(hof[j].avg_score, hof[j].recalc_count, hof[j].cmds.len(), hof[j - 1].avg_score, hof[j - 1].recalc_count, hof[j - 1].cmds.len()) } }) {
+        hof_swap(hof, j, j - 1);
+        j = j - 1
+    }
+}
+
+// ---------------------------------------------------------------- Exact Noblis Fresh-Sample Adaptive Learning
+
+fn apply_adaptive_learning(
+    spec: &ProblemSpec,
+    best_raw: &Vec<u64>,
+    inputs: &mut Vec<f32>,
+    targets: &mut Vec<f32>,
+    seed: u64
+) {
+    when(best_raw.len() == 0) { return((), @apply_adaptive_learning) };
+    let ni = spec.labels.len();
+    let (mut adapt_in, mut adapt_tgt) = with_rng(seed) { sample_experiments(spec, ADAPT_SAMPLE_SIZE) };
+    let mut full_best = build_full_cmds(spec, best_raw, &adapt_in, &adapt_tgt);
+    let m = adapt_tgt.len();
+    let mut errs: Vec<f64> = Vec::with_capacity(m);
+    let mut is_bad: Vec<Bool> = Vec::with_capacity(m);
+    let (mut max_e, mut sum_e, mut cnt_v) = (0.0, 0.0, 0usize);
+    for_n(m) { i =>
+        let pred = eval_commands_f64(&adapt_in, i * ni, &full_best, 0, full_best.len());
+        let tgt = adapt_tgt[i] as f64;
+        let (pv, tv) = (is_valid_f64(pred), is_valid_f64(tgt));
+        if(pv and { tv }) {
+            let e = if(abs_f64(tgt) < 0.00005 and { abs_f64(pred) < 0.00005 }) { 0.0 }
+                else { abs_f64(pred / tgt - 1.0) };
+            Vec::push(&mut errs, e); Vec::push(&mut is_bad, false);
+            when(e > max_e) { max_e = e };
+            sum_e = sum_e + e; cnt_v = cnt_v + 1
+        } else {
+            Vec::push(&mut errs, 0.0); Vec::push(&mut is_bad, pv != tv)
+        }
+    };
+    let avg_e = if(cnt_v > 0) { sum_e / f64(int(cnt_v)) } else { 0.0 };
+    let mut hard: Vec<usize> = Vec::new();
+    for_n(m) { i =>
+        when(is_bad[i] or { abs_f64(errs[i] - max_e) < abs_f64(errs[i] - avg_e) }) { Vec::push(&mut hard, i) }
+    };
+    when(hard.len() < 16) {
+        free_vec(&mut hard);
+        for_n(m) { i => when(is_bad[i] or { errs[i] > avg_e }) { Vec::push(&mut hard, i) } }
+    };
+    let nh = hard.len();
+    when(nh > 0) {
+        let half = targets.len() / 2;
+        let take_n = if(nh < half) { nh } else { half };
+        let mut st = int_wrapping_add(seed, 19937u64);
+        for_n(take_n) { i =>
+            let hi = hard[(splitmix_step(&mut st) as usize) % nh];
+            for_n(ni) { j => inputs[i * ni + j] = adapt_in[hi * ni + j] };
+            targets[i] = adapt_tgt[hi]
+        }
+    };
+    free_vec(&mut hard); free_vec(&mut errs); free_vec(&mut is_bad);
+    free_vec(&mut full_best); free_vec(&mut adapt_in); free_vec(&mut adapt_tgt)
+}
+
+// ---------------------------------------------------------------- Main 100% GPU-Resident Training Loop
+
+fn target_colony_size(spec: &ProblemSpec, g_rel: usize) -> usize {
+    if(g_rel < 5000) {
+        if((g_rel % 2000) < 20) { spec.initial_colony_size } else { spec.steady_colony_size }
+    } else {
+        if((g_rel % 1000) < 50) { spec.initial_colony_size } else { spec.steady_colony_size }
+    }
+}
+
+pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, String> / {Console, Clock, FileRead, FileWrite, FileChange, Notify} {
+    let run_start_epoch = now() / 1000000000;
+    let save_log = not(cfg.log_dir.is_empty());
+    let mut file_log = if(save_log) { String::with_capacity(16384) } else { String::new() };
+    let n_cpu = os_available_parallelism();
+    let workers = if(n_cpu < 1i64) { 1usize } else if(n_cpu > 64i64) { 64usize } else { n_cpu as usize };
+    let ni = spec.labels.len();
+    let n_exps = spec.experiments_per_gen;
+    let max_gen_score = MAX_SCORE * (n_exps as i32);
+    let adapt_thresh = (max_gen_score / 100i32) * 95i32;
+
+    let op_tbl = build_op_table(&spec.allowed_ops, spec.n_adjunct);
+    let max_col = if(spec.initial_colony_size > spec.steady_colony_size) { spec.initial_colony_size } else { spec.steady_colony_size };
+    let mut pool = match(open_gpu_colony_pool(&cfg.gpus, n_exps, ni, max_col, &op_tbl)) {
+        Ok(g) => g,
+        Err(e) => return(Err(e), @train_beagle)
+    };
+    let ng = pool.devs.len();
+    let fit_name = if(spec.use_corr_fit) { "CorrelationFitFunc" } else { "StdFitFunc" };
+    when(save_log) {
+        file_log.push_str(str_cat((
+            "GPU-Resident BEAGLE: Running ", spec.name.as_str(), "-", fit_name,
+            " on ", pool.summary.as_str(),
+            " (seed=", cfg.seed as i64, ", started=", format_epoch_timestamp(run_start_epoch, " ").as_str(), ")\n"
+        )).as_str())
+    };
+    let term = tui_enter(cfg.interactive and { not(cfg.quiet) });
+    when(term.active) {
+        print(ansi_init());
+        let hof_init: Vec<String> = Vec::new();
+        let dash0 = render_dashboard(
+            spec.name.as_str(), fit_name, workers, pool.summary.as_str(), cfg.seed,
+            0i64, 0, 0, 0i64, 0i64, 0, spec.initial_colony_size, 0,
+            0i32, 0i32, max_gen_score, 0, 0, 0, "(building initial colony on GPU...)", "(initializing)", &hof_init
+        );
+        print(dash0.as_str())
+    };
+    when(not(cfg.quiet) and { not(term.active) }) {
+        on_log(str_cat(("GPU-Resident BEAGLE: Running ", spec.name.as_str(), "-", fit_name, " on ", pool.summary.as_str(), " (seed=", cfg.seed as i64, ")")))
+    };
+
+    // Build initial colony 100% ON GPU directly in VRAM!
+    let t_init0 = monotonic();
+    match(gpu_init_colony(&mut pool, spec.initial_colony_size, cfg.seed, ni)) {
+        Ok(_) => (),
+        Err(e) =>
+            when(term.active) { print(ansi_exit()) };
+            tui_leave(term);
+            close_gpu_colony_pool(pool);
+            return(Err(e), @train_beagle)
+    };
+    let init_ms = (monotonic() - t_init0) / 1000000;
+    let init_orgs = pool_total_orgs(&pool);
+    let init_cmds = pool_total_cmds(&pool);
+    when(not(cfg.quiet) and { not(term.active) }) {
+        on_log(str_cat(("Created initial colony of ", init_orgs, " organisms (", init_cmds, " cmds) on GPU in ", init_ms, " ms")))
+    };
+    when(save_log) {
+        file_log.push_str(str_cat(("Created initial colony of ", init_orgs, " organisms (", init_cmds, " cmds) on GPU in ", init_ms, " ms\n")).as_str())
+    };
+
+    let t_train0 = monotonic();
+    let mut paused_ns = 0i64;
+    let mut last_log_ms = 0i64;
+    let mut last_file_log_ms = 0i64;
+    let mut last_tui_ms = 0i64;
+    let mut force_reset = false;
+    let mut total_births = init_orgs;
+    let mut best_ever = BestGenome { cmds: Vec::new(), score: -2147483647i32, recalc_count: 0, birth_found: 0, time_ms: 0, verified: false };
+    let mut hof: Vec<Elite> = Vec::new();
+    let mut gen_at_reset = 0usize;
+    let mut reset_count = 0usize;
+    let mut highest_since_reset = -2147483647i32;
+    let mut births_at_highest = total_births;
+    let mut gen = 1usize;
+    let mut err_msg = String::new();
+    let mut done = false;
+    let mut verified_cmds: Vec<u64> = Vec::new();
+    let mut best_val_pass = 0usize;
+    let mut best_val_cmds: Vec<u64> = Vec::new();
+
+    while({ not(done) and { gen <= cfg.max_generations } }) {
+        let t_g0 = monotonic();
+        let gen_seed = int_wrapping_add(cfg.seed, int_wrapping_mul(gen as u64, 6364136223846793005u64));
+        let (mut inputs, mut targets) = with_rng(gen_seed) { sample_experiments(spec, n_exps) };
+
+        // Exact Noblis Adaptive Learning (CPU, tiny 4096-pt batch on 1 organism)
+        when(hof.len() > 0 and { hof[0].avg_score > adapt_thresh }) {
+            let h0 = &hof[0];
+            apply_adaptive_learning(spec, &h0.cmds, &mut inputs, &mut targets, int_wrapping_add(gen_seed, 31337u64))
+        };
+
+        // 1. Score entire VRAM-resident colony on GPU (ZERO colony PCIe upload!)
+        let t_gpu0 = monotonic();
+        match(gpu_score_colony(&pool, &inputs, &targets, ni, n_exps, spec.use_corr_fit)) {
+            Ok(_) => (),
+            Err(e) => err_msg = e; done = true
+        };
+        let score_ms = (monotonic() - t_gpu0) / 1000000;
+
+        when(not(done)) {
+            // 2. Re-score & sort Hall-of-Fame elites on CPU (<= 16 scripts)
+            hof_rescore_and_sort(&mut hof, &inputs, &targets, ni, n_exps, spec.use_corr_fit);
+
+            // Inject HOF elites into VRAM every 20 gens BEFORE Front 0 reduction (exact BEAGLE semantics!)
+            when(hof.len() > 0 and { (gen % 20) == 0 }) {
+                let mut hscripts: Vec<Vec<u64>> = Vec::with_capacity(hof.len());
+                let mut hscores: Vec<i32> = Vec::with_capacity(hof.len());
+                for_n(hof.len()) { hi =>
+                    let h = &hof[hi];
+                    Vec::push(&mut hscripts, clone(&h.cmds));
+                    Vec::push(&mut hscores, h.avg_score)
+                };
+                match(gpu_inject_hof(&mut pool.devs[0], &hscripts, &hscores)) {
+                    Ok(_) => (), Err(e) => err_msg = e; done = true
+                };
+                for_n(hscripts.len()) { hi => free_vec(&mut hscripts[hi]) };
+                free_vec(&mut hscripts); free_vec(&mut hscores)
+            }
+        };
+
+        when(not(done)) {
+            let t_evo0 = monotonic();
+            // 3. Lock-free GPU Front 0 + Best + Shortest Near-Perfect reduction (832 B D2H per GPU!)
+            let near_perf = max_gen_score - 200000i32;
+            let reds = match(gpu_reduce_front(&pool, near_perf)) {
+                Ok(r) => r,
+                Err(e) => err_msg = e; done = true; Vec::new()
+            };
+
+            when(not(done)) {
+                // Merge global best & shortest across GPUs (`O(ng)`)
+                let mut best_sc = -2147483647i32;
+                let mut best_len = (MAX_SCRIPT_LEN + 1) as u32;
+                let mut best_gpu = 0usize;
+                let mut best_idx = NONE_U32;
+                let mut short_len = (MAX_SCRIPT_LEN + 1) as u32;
+                let mut short_sc = -2147483647i32;
+                let mut short_gpu = 0usize;
+                let mut short_idx = NONE_U32;
+                for_n(ng) { g =>
+                    let r = &reds[g];
+                    when(r.best_idx != NONE_U32 and { r.best_sc > best_sc or { r.best_sc == best_sc and { r.best_len < best_len } } }) {
+                        best_sc = r.best_sc; best_len = r.best_len; best_gpu = g; best_idx = r.best_idx
+                    };
+                    when(r.short_idx != NONE_U32 and { r.short_len < short_len or { r.short_len == short_len and { r.short_sc > short_sc } } }) {
+                        short_len = r.short_len; short_sc = r.short_sc; short_gpu = g; short_idx = r.short_idx
+                    }
+                };
+
+                // Download ONLY top 1-2 scripts (~1.6 KB total!) for HOF & verification
+                let mut gcmds: Vec<u64> = Vec::new();
+                let mut scmds: Vec<u64> = Vec::new();
+                when(best_idx != NONE_U32) {
+                    let same_g = short_idx != NONE_U32 and { short_gpu == best_gpu } and { short_idx != best_idx };
+                    let idx1 = if(same_g) { short_idx } else { NONE_U32 };
+                    match(gpu_extract_pair(&pool.devs[best_gpu], best_idx, idx1)) {
+                        Ok((c0, c1)) => gcmds = c0; scmds = c1,
+                        Err(e) => err_msg = e; done = true
+                    };
+                    when(not(done) and { short_idx != NONE_U32 } and { not(same_g) } and { short_gpu != best_gpu }) {
+                        match(gpu_extract_pair(&pool.devs[short_gpu], short_idx, NONE_U32)) {
+                            Ok((c0, mut c1)) => scmds = c0; free_vec(&mut c1),
+                            Err(e) => err_msg = e; done = true
+                        }
+                    }
+                };
+                when(not(done)) {
+                    hof_insert(&mut hof, &gcmds, best_sc);
+                    when(scmds.len() > 0) { hof_insert(&mut hof, &scmds, short_sc) };
+
+                    // 4. Track progress since reset & best ever across resets
+                    when(hof.len() > 0) {
+                        let top_sc = hof[0].avg_score;
+                        let top_rc = hof[0].recalc_count;
+                        let top_len = hof[0].cmds.len();
+                        when(top_sc > highest_since_reset) {
+                            highest_since_reset = top_sc;
+                            births_at_highest = total_births
+                        };
+                        when(best_ever.cmds.len() == 0 or { elite_better(top_sc, top_rc, top_len, best_ever.score, best_ever.recalc_count, best_ever.cmds.len()) }) {
+                            free_vec(&mut best_ever.cmds);
+                            let h0 = &hof[0];
+                            best_ever = BestGenome {
+                                cmds: clone(&h0.cmds), score: top_sc, recalc_count: top_rc,
+                                birth_found: total_births, time_ms: (monotonic() - t_train0) / 1000000, verified: false
+                            }
+                        }
+                    };
+
+                    // 5. Verification check
+                    let check_now = (not(cfg.no_early_stop) and {
+                            best_sc >= max_gen_score - 500000i32
+                            or { hof.len() > 0 and { hof[0].avg_score >= max_gen_score - 2000000i32 } and { (gen % 10) == 0 } }
+                        })
+                        or { cfg.no_early_stop and { hof.len() > 0 } and { hof[0].avg_score >= max_gen_score - 2000000i32 } and { (gen % 50) == 0 } };
+                    when(check_now) {
+                        let (ok1, vp1, mut full1) = try_verify_fresh(spec, &gcmds, gen_seed);
+                        when(vp1 > best_val_pass) { best_val_pass = vp1; free_vec(&mut best_val_cmds); best_val_cmds = clone(&gcmds) };
+                        if(ok1 and { not(cfg.no_early_stop) }) {
+                            free_vec(&mut best_ever.cmds);
+                            best_ever.verified = true; best_ever.cmds = clone(&gcmds); best_ever.score = best_sc;
+                            verified_cmds = full1; done = true
+                        } else {
+                            free_vec(&mut full1);
+                            when(scmds.len() > 0) {
+                                let (ok_s, vp_s, mut full_s) = try_verify_fresh(spec, &scmds, int_wrapping_add(gen_seed, 313131u64));
+                                when(vp_s > best_val_pass) { best_val_pass = vp_s; free_vec(&mut best_val_cmds); best_val_cmds = clone(&scmds) };
+                                if(ok_s and { not(cfg.no_early_stop) }) {
+                                    free_vec(&mut best_ever.cmds);
+                                    best_ever.verified = true; best_ever.cmds = clone(&scmds); best_ever.score = short_sc;
+                                    verified_cmds = full_s; done = true
+                                } else { free_vec(&mut full_s) }
+                            };
+                            when(not(done) and { hof.len() > 0 }) {
+                                let h0 = &hof[0];
+                                when(not(cmds_equal(&h0.cmds, &gcmds))) {
+                                    let (ok2, vp2, mut full2) = try_verify_fresh(spec, &h0.cmds, int_wrapping_add(gen_seed, 424242u64));
+                                    when(vp2 > best_val_pass) { best_val_pass = vp2; free_vec(&mut best_val_cmds); best_val_cmds = clone(&h0.cmds) };
+                                    if(ok2 and { not(cfg.no_early_stop) }) {
+                                        free_vec(&mut best_ever.cmds);
+                                        best_ever.verified = true; best_ever.cmds = clone(&h0.cmds); best_ever.score = h0.avg_score;
+                                        verified_cmds = full2; done = true
+                                    } else { free_vec(&mut full2) }
+                                }
+                            }
+                        }
+                    };
+                    free_vec(&mut gcmds);
+                    free_vec(&mut scmds);
+
+                    // 6. Stagnation Reset OR 100% GPU-Resident NSGA-II Pareto Reproduction!
+                    when(not(done)) {
+                        let do_reset = force_reset or {
+                            cfg.reset_after_births > 0
+                                and { total_births >= births_at_highest + cfg.reset_after_births }
+                        };
+                        force_reset = false;
+                        if(do_reset) {
+                            reset_count = reset_count + 1;
+                            let el_s = (monotonic() - t_init0 - paused_ns) / 1000000000;
+                            when(not(cfg.quiet) and { not(term.active) }) {
+                                on_log(str_cat((
+                                    "[", el_s, "s] Resetting GPU colony fresh #", reset_count, " at gen ", gen,
+                                    " (no progress for ", total_births - births_at_highest, " births; since_reset=", highest_since_reset as i64,
+                                    ", best_ever=", best_ever.score as i64, ")"
+                                )))
+                            };
+                            gen_at_reset = gen;
+                            hof_free_all(&mut hof);
+                            highest_since_reset = -2147483647i32;
+                            let rseed = int_wrapping_add(gen_seed, int_wrapping_mul(reset_count as u64, 11400714819323198485u64));
+                            match(gpu_init_colony(&mut pool, spec.initial_colony_size, rseed, ni)) {
+                                Ok(_) => (), Err(e) => err_msg = e; done = true
+                            };
+                            total_births = total_births + pool_total_orgs(&pool);
+                            births_at_highest = total_births
+                        } else {
+                            // 6a. Merge global 1-per-length Pareto Front 0 across all GPUs (`O(101 * ng)`)
+                            let mut front_gpu = [0usize; 101];
+                            let mut front_org = [NONE_U32; 101];
+                            let mut front_cnt = 0usize;
+                            let mut running_best = 1i32;
+                            let mut l = 1usize;
+                            while({ l <= MAX_SCRIPT_LEN }) {
+                                let mut bsc = 1i32;
+                                let mut bg = 0usize;
+                                let mut bi = NONE_U32;
+                                for_n(ng) { g =>
+                                    let s = reds[g].best_by_len[l];
+                                    let idx = reds[g].best_idx_by_len[l];
+                                    when(idx != NONE_U32 and { s > bsc }) { bsc = s; bg = g; bi = idx }
+                                };
+                                when(bi != NONE_U32 and { bsc > running_best }) {
+                                    front_gpu[l] = bg; front_org[l] = bi;
+                                    running_best = bsc; front_cnt = front_cnt + 1
+                                };
+                                l = l + 1
+                            };
+
+                            let mut dev_front_idxs: Vec<Vec<u32>> = Vec::with_capacity(ng);
+                            for_n(ng) { _ => Vec::push(&mut dev_front_idxs, Vec::filled(101, NONE_U32)) };
+                            l = 1;
+                            while({ l <= MAX_SCRIPT_LEN }) {
+                                when(front_org[l] != NONE_U32) { dev_front_idxs[front_gpu[l]][l] = front_org[l] };
+                                l = l + 1
+                            };
+
+                            // 6b. Gather 100 microcosm + 4096 partner candidates on GPU (~50 KB D2H)
+                            let per_g_samp = (TOTAL_SAMPLES_N + ng - 1) / ng;
+                            let mut samples = match(gpu_sample_meta(&pool, int_wrapping_add(gen_seed, 777u64), per_g_samp)) {
+                                Ok(v) => v, Err(e) => err_msg = e; done = true; Vec::new()
+                            };
+
+                            when(not(done)) {
+                                // 6c. Build microcosm Pareto layers (<= 32 layers) & select elite partner indices
+                                let mut layer_cuts = build_layers_from_samples(&samples, &dev_front_idxs);
+                                let nl = layer_cuts.len();
+                                let mut cuts_flat: Vec<i32> = Vec::with_capacity(nl * 101);
+                                for_n(nl) { li => for_n(101) { ll => Vec::push(&mut cuts_flat, layer_cuts[li][ll]) } };
+
+                                let mut partner_idxs: Vec<Vec<u32>> = Vec::with_capacity(ng);
+                                for_n(ng) { _ => Vec::push(&mut partner_idxs, Vec::with_capacity(512)) };
+                                l = 1;
+                                while({ l <= MAX_SCRIPT_LEN }) {
+                                    when(front_org[l] != NONE_U32) { Vec::push(&mut partner_idxs[front_gpu[l]], front_org[l]) };
+                                    l = l + 1
+                                };
+                                for_n(ng) { g =>
+                                    let s = &samples[g];
+                                    let n_s = s.len() / 3;
+                                    let start_k = if(n_s > 100) { 100 } else { 0 };
+                                    let mut k = start_k;
+                                    while({ k < n_s }) {
+                                        let idx = s[k * 3];
+                                        let len = s[k * 3 + 1] as usize;
+                                        let sc = u32_to_i32_bits(s[k * 3 + 2]);
+                                        when(len > 0 and { len <= MAX_SCRIPT_LEN }) {
+                                            if(dev_front_idxs[g][len] == idx) {
+                                                Vec::push(&mut partner_idxs[g], idx)
+                                            } else {
+                                                let ly = estimate_layer_cpu(len, sc, &layer_cuts);
+                                                when(ly <= CROSSOVER_LAYER_MAX) { Vec::push(&mut partner_idxs[g], idx) }
+                                            }
+                                        };
+                                        k = k + 1
+                                    }
+                                };
+                                for_n(samples.len()) { g => free_vec(&mut samples[g]) };
+                                free_vec(&mut samples);
+
+                                // 6d. Count organisms per Pareto layer on GPU (128 B D2H!)
+                                let mut layer_sizes = match(gpu_count_layers(&pool, &dev_front_idxs, &cuts_flat, nl)) {
+                                    Ok(v) => v, Err(e) => err_msg = e; done = true; Vec::new()
+                                };
+
+                                when(not(done)) {
+                                    // 6e. Compute exact NSGA-II offspring quotas (`front_target`, `layer_targets`)
+                                    let target_sz = target_colony_size(spec, gen - gen_at_reset);
+                                    let mut total_w = 0.0;
+                                    let mut w = 1.0 / DECAY_FACTOR;
+                                    for_n(nl + 1) { _ => total_w = total_w + w; w = w / DECAY_FACTOR };
+                                    let front_target = if(front_cnt > 0) {
+                                        (f64(int(target_sz)) / DECAY_FACTOR) / f64(int(front_cnt)) / total_w
+                                    } else { 0.0 };
+                                    let mut layer_targets_f32: Vec<f32> = Vec::with_capacity(nl);
+                                    let mut lw = 1.0 / (DECAY_FACTOR * DECAY_FACTOR);
+                                    for_n(nl) { li =>
+                                        let sz = layer_sizes[li];
+                                        let lt = if(sz > 0) { (f64(int(target_sz)) * lw) / f64(int(sz)) / total_w } else { 0.0 };
+                                        Vec::push(&mut layer_targets_f32, lt as f32);
+                                        lw = lw / DECAY_FACTOR
+                                    };
+
+                                    // Pre-expand Front 0 child counts per GPU (`O(100)`) so Pass 9A runs 1 thread/child!
+                                    let mut dev_front_orgs: Vec<Vec<u32>> = Vec::with_capacity(ng);
+                                    let mut dev_front_prefixes: Vec<Vec<u32>> = Vec::with_capacity(ng);
+                                    let mut dev_front_totals: Vec<u32> = Vec::filled(ng, 0u32);
+                                    for_n(ng) { _ =>
+                                        Vec::push(&mut dev_front_orgs, Vec::with_capacity(101));
+                                        Vec::push(&mut dev_front_prefixes, Vec::with_capacity(102))
+                                    };
+                                    let mut fst = int_wrapping_add(gen_seed, 54321u64);
+                                    l = 1;
+                                    while({ l <= MAX_SCRIPT_LEN }) {
+                                        when(front_org[l] != NONE_U32) {
+                                            let g = front_gpu[l];
+                                            let u0 = f64(int(int_and(int_shr(splitmix_step(&mut fst), 11u64), 9007199254740991u64))) * (1.0 / 9007199254740992.0);
+                                            let prob = front_target * (0.75 + u0 * 0.5);
+                                            let base_c = if(prob > 0.0) { int(prob) as u32 } else { 0u32 };
+                                            let frac = prob - f64(int(base_c));
+                                            let u1 = f64(int(int_and(int_shr(splitmix_step(&mut fst), 11u64), 9007199254740991u64))) * (1.0 / 9007199254740992.0);
+                                            let n_ch = base_c + (if(u1 < frac) { 1u32 } else { 0u32 });
+                                            when(n_ch > 0u32) {
+                                                Vec::push(&mut dev_front_orgs[g], front_org[l]);
+                                                Vec::push(&mut dev_front_prefixes[g], dev_front_totals[g]);
+                                                dev_front_totals[g] = dev_front_totals[g] + n_ch
+                                            }
+                                        };
+                                        l = l + 1
+                                    };
+
+                                    // 6f. Pack global elite partner pool & run 100% GPU reproduction + double-buffer swap!
+                                    let n_partners = match(gpu_prepare_partners(&pool, &partner_idxs)) {
+                                        Ok(np) => np, Err(e) => err_msg = e; done = true; 0
+                                    };
+                                    when(not(done)) {
+                                        match(gpu_reproduce(
+                                            &mut pool, &dev_front_orgs, &dev_front_prefixes, &dev_front_totals,
+                                            &layer_targets_f32, nl, n_partners,
+                                            int_wrapping_add(gen_seed, 99991u64), ni
+                                        )) {
+                                            Ok(_) => (), Err(e) => err_msg = e; done = true
+                                        };
+                                        total_births = total_births + pool_total_orgs(&pool)
+                                    };
+                                    for_n(ng) { g => free_vec(&mut dev_front_orgs[g]); free_vec(&mut dev_front_prefixes[g]) };
+                                    free_vec(&mut dev_front_orgs); free_vec(&mut dev_front_prefixes); free_vec(&mut dev_front_totals);
+                                    free_vec(&mut layer_targets_f32)
+                                };
+                                for_n(ng) { g => free_vec(&mut partner_idxs[g]) };
+                                free_vec(&mut partner_idxs);
+                                free_vec(&mut layer_sizes);
+                                free_vec(&mut cuts_flat);
+                                free_vec(&mut layer_cuts)
+                            };
+                            for_n(ng) { g => free_vec(&mut dev_front_idxs[g]) };
+                            free_vec(&mut dev_front_idxs)
+                        }
+                    };
+
+                    let gen_ms = (monotonic() - t_g0) / 1000000;
+                    let evo_ms = (monotonic() - t_evo0) / 1000000;
+                    let col_cnt = pool_total_orgs(&pool);
+                    let elapsed_ms = (monotonic() - t_init0 - paused_ns) / 1000000;
+                    if(term.active) {
+                        when(gen <= 3 or { done } or { elapsed_ms - last_tui_ms >= 200i64 }) {
+                            last_tui_ms = elapsed_ms;
+                            let cur_top = if(hof.len() > 0) { hof[0].avg_score } else { best_sc };
+                            let target_sz = target_colony_size(spec, gen - gen_at_reset);
+                            let best_inline = if(best_ever.cmds.len() > 0) { format_genome_inline(&best_ever.cmds, &spec.labels) } else { String::from("(none)") };
+                            let best_latex = if(best_ever.cmds.len() > 0) { format_genome_latex(&best_ever.cmds, &spec.labels) } else { String::from("(none)") };
+                            let mut hof_lines: Vec<String> = Vec::new();
+                            let show_n = if(hof.len() < 5) { hof.len() } else { 5 };
+                            for_n(show_n) { hi =>
+                                let h = &hof[hi];
+                                let fl = format_genome_inline(&h.cmds, &spec.labels);
+                                Vec::push(&mut hof_lines, str_cat(("#", hi + 1, " ", h.avg_score as i64, " (x", h.recalc_count, ", len ", h.cmds.len(), ") ", fl.as_str())))
+                            };
+                            let dash = render_dashboard(
+                                spec.name.as_str(), fit_name, workers, pool.summary.as_str(), cfg.seed,
+                                elapsed_ms, gen, reset_count, score_ms, evo_ms, col_cnt, target_sz, total_births,
+                                cur_top, best_ever.score, max_gen_score, best_ever.recalc_count, best_ever.cmds.len(),
+                                best_val_pass, best_inline.as_str(), best_latex.as_str(), &hof_lines
+                            );
+                            print(dash.as_str())
+                        };
+                        let key = tui_poll_key(&term);
+                        if(key == 113i32 or { key == 81i32 }) {
+                            done = true
+                        } else when(key == 27i32 or { key == 112i32 } or { key == 80i32 }) {
+                            let t_pause0 = monotonic();
+                            tui_drain_input(&term);
+                            tui_pause_raw(&term);
+                            print(ansi_show_cursor());
+                            println("\n\x1b[1;33mEvolution paused...\x1b[0m\n");
+                            let mut in_menu = true;
+                            while({ in_menu }) {
+                                println("  [Q]uit & verify");
+                                println("  Resu[M]e evolution");
+                                println("  [D]isplay best organism (inline & LaTeX)");
+                                println("  [V]erify best organism (128-pt fresh test)");
+                                println("  [H]all of Fame (Top 8)");
+                                println("  [R]eset GPU colony fresh");
+                                print("Please choose: ");
+                                let choice = tui_read_line();
+                                let ch = choice.as_str();
+                                println("");
+                                if(ch == "q" or { ch == "Q" }) {
+                                    done = true; in_menu = false
+                                } else if(ch == "m" or { ch == "M" } or { ch == "" }) {
+                                    println("Resuming evolution...");
+                                    in_menu = false
+                                } else if(ch == "d" or { ch == "D" }) {
+                                    if(best_ever.cmds.len() > 0) {
+                                        let mut full = build_full_cmds(spec, &best_ever.cmds, &inputs, &targets);
+                                        println(str_cat(("Inline: ", format_genome_inline(&full, &spec.labels).as_str())).as_str());
+                                        println(str_cat(("LaTeX:  ", format_genome_latex(&full, &spec.labels).as_str())).as_str());
+                                        free_vec(&mut full)
+                                    } else { println("No best organism yet.") };
+                                    println("")
+                                } else if(ch == "v" or { ch == "V" }) {
+                                    if(best_ever.cmds.len() > 0) {
+                                        let (vok, vp, mut full) = try_verify_fresh(spec, &best_ever.cmds, int_wrapping_add(gen_seed, 555555u64));
+                                        let tag = if(vok) { "VERIFIED" } else { "NOT-VERIFIED" };
+                                        println(str_cat(("Validation (0.1% tol): ", vp, "/128 passed [", tag, "]")).as_str());
+                                        println(str_cat(("LaTeX: ", format_genome_latex(&full, &spec.labels).as_str())).as_str());
+                                        free_vec(&mut full)
+                                    } else { println("No best organism yet.") };
+                                    println("")
+                                } else if(ch == "h" or { ch == "H" }) {
+                                    let show_h = if(hof.len() < 8) { hof.len() } else { 8 };
+                                    for_n(show_h) { hi =>
+                                        let h = &hof[hi];
+                                        println(str_cat(("  #", hi + 1, " score=", h.avg_score as i64, " x", h.recalc_count, " len=", h.cmds.len(), " | ", format_genome_inline(&h.cmds, &spec.labels).as_str())).as_str())
+                                    };
+                                    println("")
+                                } else if(ch == "r" or { ch == "R" }) {
+                                    force_reset = true;
+                                    println("Scheduled fresh GPU colony reset on next generation. Resuming...");
+                                    in_menu = false
+                                } else {
+                                    println("Invalid input. Choose Q, M, D, V, H, or R.\n")
+                                }
+                            };
+                            paused_ns = paused_ns + (monotonic() - t_pause0);
+                            when(not(done)) {
+                                tui_resume_raw(&term);
+                                print(ansi_hide_cursor())
+                            }
+                        }
+                    } else {
+                        let should_log = not(cfg.quiet) and {
+                            cfg.log_every_sec == 0
+                            or { gen <= 3 }
+                            or { done }
+                            or { elapsed_ms - last_log_ms >= (cfg.log_every_sec as i64) * 1000i64 }
+                        };
+                        when(should_log) {
+                            last_log_ms = elapsed_ms;
+                            let cur_top = if(hof.len() > 0) { hof[0].avg_score as i64 } else { best_sc as i64 };
+                            on_log(str_cat((
+                                ("[", elapsed_ms / 1000, "s] Gen ", gen, " (r", reset_count, "): Score ", score_ms, "ms Evo ", evo_ms, "ms (tot ", gen_ms, "ms) | "),
+                                ("col ", col_cnt, ", births ", total_births, " | top=", cur_top, " ever=", best_ever.score as i64),
+                                ("/", max_gen_score as i64, " (len ", best_ever.cmds.len(), ", maxval=", best_val_pass, "/128)")
+                            )))
+                        }
+                    };
+
+                    when(save_log and { gen <= 3 or { done } or { elapsed_ms - last_file_log_ms >= 5000i64 } }) {
+                        last_file_log_ms = elapsed_ms;
+                        let cur_top_f = if(hof.len() > 0) { hof[0].avg_score as i64 } else { best_sc as i64 };
+                        file_log.push_str(str_cat((
+                            ("[", format_duration_hms(elapsed_ms).as_str(), "] Gen ", gen, " (r", reset_count, "): Score ", score_ms, "ms Evo ", evo_ms, "ms | "),
+                            ("col ", col_cnt, ", births ", total_births, " | top=", cur_top_f, " ever=", best_ever.score as i64),
+                            ("/", max_gen_score as i64, " (len ", best_ever.cmds.len(), ", maxval=", best_val_pass, "/128)\n")
+                        )).as_str())
+                    };
+
+                    when(cfg.stop_after_births > 0 and { total_births > cfg.stop_after_births }) { done = true };
+                    when(cfg.stop_after_sec > 0 and { elapsed_ms >= (cfg.stop_after_sec as i64) * 1000i64 }) { done = true };
+                    gen = gen + 1
+                }
+            }
+        };
+        free_vec(&mut inputs);
+        free_vec(&mut targets)
+    };
+
+    when(term.active) { print(ansi_exit()) };
+    tui_leave(term);
+    hof_free_all(&mut hof);
+    close_gpu_colony_pool(pool);
+    when(not(err_msg.is_empty())) { return(Err(err_msg), @train_beagle) };
+
+    let (final_cmds, v_pass, v_tot) = if(best_ever.verified) {
+        (verified_cmds, 128usize, 128usize)
+    } else {
+        let (ok1, vp1, mut out_cmds) = try_verify_fresh(spec, &best_ever.cmds, int_wrapping_add(cfg.seed, 1234567u64));
+        let mut out_vp = vp1;
+        if(ok1 and { out_cmds.len() > 0 }) {
+            best_ever.verified = true
+        } else when(best_val_cmds.len() > 0) {
+            let (ok2, vp2, mut full2) = try_verify_fresh(spec, &best_val_cmds, int_wrapping_add(cfg.seed, 1234567u64));
+            if(ok2 or { vp2 > out_vp }) {
+                free_vec(&mut out_cmds);
+                out_cmds = full2;
+                out_vp = vp2;
+                when(ok2) { best_ever.verified = true }
+            } else {
+                free_vec(&mut full2)
+            }
+        };
+        (out_cmds, out_vp, 128usize)
+    };
+    free_vec(&mut best_val_cmds);
+    let tot_ms = (monotonic() - t_init0) / 1000000;
+    best_ever.time_ms = tot_ms;
+    let status_tag = if(best_ever.verified) { "VERIFIED" } else { "NOT-VERIFIED" };
+    let inline_final = format_genome_inline(&final_cmds, &spec.labels);
+    let latex_final = format_genome_latex(&final_cmds, &spec.labels);
+    when(save_log) {
+        let _ = make_dir(cfg.log_dir.clone());
+        let (_, _, vrep) = validate_best_report(spec, &final_cmds, int_wrapping_add(cfg.seed, 9876543u64), fit_name);
+        file_log.push_str("\nFormula as LaTeX:\n");
+        file_log.push_str(latex_final.as_str());
+        file_log.push_str("\n\nModel Genome: ");
+        file_log.push_str(inline_final.as_str());
+        file_log.push_str("\n\n");
+        file_log.push_str(vrep.as_str());
+        file_log.push_str(str_cat((
+            ("Summary: ", v_pass, "/", v_tot, " passed [", status_tag, "] | "),
+            ("gens=", gen - 1, " births=", total_births, " resets=", reset_count, " | Total wall-clock: ", tot_ms, " ms\n")
+        )).as_str());
+        let ts_file = format_epoch_timestamp(run_start_epoch, "-");
+        let log_path = str_cat((
+            cfg.log_dir.as_str(), "/", spec.name.as_str(), "-", fit_name, "-",
+            ts_file.as_str(), "-s", cfg.seed as i64, "-", status_tag, ".txt"
+        ));
+        let _ = write_text(log_path.as_str(), file_log.as_str()); ()
+    };
+    if(cfg.quiet) {
+        on_log(str_cat((
+            (spec.name.as_str(), "\t", status_tag, "\t", v_pass, "/", v_tot, "\t", tot_ms, " ms\t"),
+            ("gens=", gen - 1, "\tbirths=", total_births, "\tresets=", reset_count, "\tscore=", best_ever.score as i64, "\t", latex_final.as_str())
+        )))
+    } else {
+        on_log(str_cat(("Best genome: ", inline_final.as_str())));
+        on_log(str_cat(("LaTeX: ", latex_final.as_str())));
+        on_log(str_cat((
+            ("Validation (0.1% tol): ", v_pass, "/", v_tot, " passed [", status_tag, "] | "),
+            ("gens=", gen - 1, " births=", total_births, " resets=", reset_count, " | Total wall-clock: ", tot_ms, " ms")
+        )))
+    };
+    best_ever.cmds = final_cmds;
+    Ok(best_ever)
+}

@@ -1,0 +1,374 @@
+// BEAGLE Stack Virtual Machine (`vm`):
+//   - Value types (`Use<[0, *]>`) for `Op`, `Cmd` (packed 8-byte `u64` GPU-native layout), and `OpProps`
+//   - Fast host-side `f32`/`f64` stack evaluator, GCL assembly printer, and LaTeX renderer
+//   - Zero heap allocations during bytecode evaluation
+
+use std::vec::{Vec};
+
+pub const STACK_SIZE: usize = 32;
+pub const CLIPBOARD_SIZE: usize = 32;
+pub const MAX_SCRIPT_LEN: usize = 100;
+pub const MAX_SCORE: i32 = 1000000i32;
+
+// Exact BEAGLE `OpEnum` byte codes (Copy is last as the sole adjunct command).
+pub const OP_END: u32    = 0u32;
+pub const OP_ADD: u32    = 1u32;
+pub const OP_CONST: u32  = 2u32;
+pub const OP_DIV: u32    = 3u32;
+pub const OP_DUP: u32    = 4u32;
+pub const OP_DEL: u32    = 5u32;
+pub const OP_LOAD: u32   = 6u32;
+pub const OP_MUL: u32    = 7u32;
+pub const OP_SIGN: u32   = 8u32;
+pub const OP_SQRT: u32   = 9u32;
+pub const OP_CBRT: u32   = 10u32;
+pub const OP_SUB: u32    = 11u32;
+pub const OP_SWAP: u32   = 12u32;
+pub const OP_PASTE: u32  = 13u32;
+pub const OP_SQUARE: u32 = 14u32;
+pub const OP_CUBE: u32   = 15u32;
+pub const OP_LN: u32     = 16u32;
+pub const OP_SIN: u32    = 17u32;
+pub const OP_COS: u32    = 18u32;
+pub const OP_TAN: u32    = 19u32;
+pub const OP_ARCSIN: u32 = 20u32;
+pub const OP_ARCCOS: u32 = 21u32;
+pub const OP_ARCTAN: u32 = 22u32;
+pub const OP_TANH: u32   = 23u32;
+pub const OP_EXP: u32    = 24u32;
+pub const OP_POW: u32    = 25u32;
+pub const OP_COPY: u32   = 26u32;
+
+pub enum CmdKind { Only, PlusFloat, PlusIndex }
+impl Use<[0, *]> for CmdKind {}
+
+pub struct OpProps { pub kind: CmdKind, pub stack_effect: i32, pub min_stack: i32 }
+impl Use<[0, *]> for OpProps {}
+
+#[inline(always)]
+pub fn op_props(op: u32) -> OpProps {
+    if(op == OP_ADD or { op == OP_DIV } or { op == OP_MUL } or { op == OP_SUB } or { op == OP_POW }) {
+        OpProps { kind: CmdKind::Only, stack_effect: -1i32, min_stack: 2i32 }
+    } else if(op == OP_CONST) {
+        OpProps { kind: CmdKind::PlusFloat, stack_effect: 1i32, min_stack: 0i32 }
+    } else if(op == OP_LOAD or { op == OP_PASTE }) {
+        OpProps { kind: CmdKind::PlusIndex, stack_effect: 1i32, min_stack: 0i32 }
+    } else if(op == OP_DUP) {
+        OpProps { kind: CmdKind::Only, stack_effect: 1i32, min_stack: 1i32 }
+    } else if(op == OP_DEL) {
+        OpProps { kind: CmdKind::Only, stack_effect: -1i32, min_stack: 1i32 }
+    } else if(op == OP_SWAP) {
+        OpProps { kind: CmdKind::Only, stack_effect: 0i32, min_stack: 2i32 }
+    } else if(op == OP_COPY) {
+        OpProps { kind: CmdKind::PlusIndex, stack_effect: 0i32, min_stack: 1i32 }
+    } else {
+        OpProps { kind: CmdKind::Only, stack_effect: 0i32, min_stack: 1i32 }
+    }
+}
+
+#[inline(always)]
+pub fn op_name(op: u32) -> &'static str {
+    if(op == OP_ADD) { "ADD" } else if(op == OP_CONST) { "CONST" } else if(op == OP_DIV) { "DIV" }
+    else if(op == OP_DUP) { "DUP" } else if(op == OP_DEL) { "DEL" } else if(op == OP_LOAD) { "LOAD" }
+    else if(op == OP_MUL) { "MUL" } else if(op == OP_SIGN) { "SIGN" } else if(op == OP_SQRT) { "SQRT" }
+    else if(op == OP_CBRT) { "CBRT" } else if(op == OP_SUB) { "SUB" } else if(op == OP_SWAP) { "SWAP" }
+    else if(op == OP_PASTE) { "PASTE" } else if(op == OP_SQUARE) { "SQUARE" } else if(op == OP_CUBE) { "CUBE" }
+    else if(op == OP_LN) { "LN" } else if(op == OP_SIN) { "SIN" } else if(op == OP_COS) { "COS" }
+    else if(op == OP_TAN) { "TAN" } else if(op == OP_ARCSIN) { "ARCSIN" } else if(op == OP_ARCCOS) { "ARCCOS" }
+    else if(op == OP_ARCTAN) { "ARCTAN" } else if(op == OP_TANH) { "TANH" } else if(op == OP_EXP) { "EXP" }
+    else if(op == OP_POW) { "POW" } else if(op == OP_COPY) { "COPY" } else { "END" }
+}
+
+// ---------------------------------------------------------------- Packed 8-byte GPU-native `Cmd` (`u64`)
+// Layout:
+//   bits  0..7 : `op` (`u8`)
+//   bits  8..31: `idx` (`u24`, for `LOAD`/`COPY`/`PASTE`)
+//   bits 32..63: IEEE-754 `f32` bits (for `CONST`)
+
+#[inline(always)]
+pub fn f32_to_u32_bits(x: f32) -> u32 {
+    int_and(f32_bits(x), 4294967295i64) as u32
+}
+
+#[inline(always)]
+pub fn u32_bits_to_f32(bits: u32) -> f32 {
+    let b = [bits; 1];
+    unsafe { ptr_read<f32>(ptr_address(ptr_const(fixed_ptr(&b))), 32) }
+}
+
+#[inline(always)]
+pub fn cmd_only(op: u32) -> u64 { op as u64 }
+
+#[inline(always)]
+pub fn cmd_idx(op: u32, idx: u32) -> u64 {
+    int_or(op as u64, int_shl(int_and(idx, 16777215u32) as u64, 8u64))
+}
+
+#[inline(always)]
+pub fn cmd_const(val: f32) -> u64 {
+    int_or(OP_CONST as u64, int_shl(f32_to_u32_bits(val) as u64, 32u64))
+}
+
+#[inline(always)]
+pub fn cmd_op(c: u64) -> u32 { int_and(c, 255u64) as u32 }
+
+#[inline(always)]
+pub fn cmd_get_idx(c: u64) -> u32 { int_and(int_shr(c, 8u64), 16777215u64) as u32 }
+
+#[inline(always)]
+pub fn cmd_get_const(c: u64) -> f32 { u32_bits_to_f32(int_shr(c, 32u64) as u32) }
+
+#[inline(always)]
+pub fn is_valid_f32(x: f32) -> Bool {
+    let b = int_and(f32_to_u32_bits(x), 2139095040u32);
+    b != 2139095040u32
+}
+
+#[inline(always)]
+pub fn is_valid_f64(x: f64) -> Bool {
+    let b = int_and(f64_bits(x), 9218868437227405312i64);
+    b != 9218868437227405312i64
+}
+
+// ---------------------------------------------------------------- Host C libm for CPU evaluation & validation
+
+#[link(name = "m")]
+extern "C" {
+    fn sqrtf(x: f32) -> f32;
+    fn cbrtf(x: f32) -> f32;
+    fn logf(x: f32) -> f32;
+    fn sinf(x: f32) -> f32;
+    fn cosf(x: f32) -> f32;
+    fn tanf(x: f32) -> f32;
+    fn asinf(x: f32) -> f32;
+    fn acosf(x: f32) -> f32;
+    fn atanf(x: f32) -> f32;
+    fn tanhf(x: f32) -> f32;
+    fn expf(x: f32) -> f32;
+    fn powf(x: f32, y: f32) -> f32;
+    fn sqrt(x: f64) -> f64;
+    fn cbrt(x: f64) -> f64;
+    fn log(x: f64) -> f64;
+    fn sin(x: f64) -> f64;
+    fn cos(x: f64) -> f64;
+    fn asin(x: f64) -> f64;
+    fn acos(x: f64) -> f64;
+    fn atan(x: f64) -> f64;
+    fn tanh(x: f64) -> f64;
+    fn exp(x: f64) -> f64;
+    fn pow(x: f64, y: f64) -> f64;
+}
+
+pub fn host_expf(x: f32) -> f32 { unsafe { expf(x) } }
+pub fn host_sqrtf(x: f32) -> f32 { unsafe { sqrtf(x) } }
+pub fn host_sinf(x: f32) -> f32 { unsafe { sinf(x) } }
+pub fn host_cosf(x: f32) -> f32 { unsafe { cosf(x) } }
+pub fn host_logf(x: f32) -> f32 { unsafe { logf(x) } }
+pub fn host_powf(x: f32, y: f32) -> f32 { unsafe { powf(x, y) } }
+
+#[inline(always)]
+pub fn fold_unary_f32(op: u32, a: f32) -> (Bool, f32) {
+    let r = if(op == OP_SIGN) { 0.0f32 - a }
+        else if(op == OP_SQUARE) { a * a }
+        else if(op == OP_CUBE) { a * a * a }
+        else if(op == OP_SQRT) { unsafe { sqrtf(a) } }
+        else if(op == OP_CBRT) { unsafe { cbrtf(a) } }
+        else if(op == OP_LN) { unsafe { logf(a) } }
+        else if(op == OP_SIN) { unsafe { sinf(a) } }
+        else if(op == OP_COS) { unsafe { cosf(a) } }
+        else if(op == OP_TAN) { unsafe { tanf(a) } }
+        else if(op == OP_ARCSIN) { unsafe { asinf(a) } }
+        else if(op == OP_ARCCOS) { unsafe { acosf(a) } }
+        else if(op == OP_ARCTAN) { unsafe { atanf(a) } }
+        else if(op == OP_TANH) { unsafe { tanhf(a) } }
+        else if(op == OP_EXP) { unsafe { expf(a) } }
+        else { return((false, 0.0f32), @fold_unary_f32) };
+    (is_valid_f32(r), r)
+}
+
+#[inline(always)]
+pub fn fold_binary_f32(op: u32, a: f32, b: f32) -> (Bool, f32) {
+    let r = if(op == OP_ADD) { a + b }
+        else if(op == OP_SUB) { a - b }
+        else if(op == OP_MUL) { a * b }
+        else if(op == OP_DIV) { a / b }
+        else if(op == OP_POW) { unsafe { powf(a, b) } }
+        else { return((false, 0.0f32), @fold_binary_f32) };
+    (is_valid_f32(r), r)
+}
+
+// Host double-precision VM evaluator (mirrors `CodeMachine64.cs` for linear regression & validation).
+pub fn eval_commands_f64(inputs: &Vec<f32>, in_off: usize, cmds: &Vec<u64>, start: usize, len: usize) -> f64 {
+    let mut stk = [0.0; 32];
+    let mut sp = 0usize;
+    let mut clip_use = [false; 32];
+    let mut clip_idx = [0u32; 32];
+    let mut clip_val = [0.0; 32];
+    for_n(len) { i =>
+        let c = cmds[start + i];
+        let op = cmd_op(c);
+        if(op == OP_LOAD) {
+            stk[sp] = inputs[in_off + (cmd_get_idx(c) as usize)] as f64; sp = sp + 1
+        } else if(op == OP_CONST) {
+            stk[sp] = cmd_get_const(c) as f64; sp = sp + 1
+        } else if(op == OP_ADD) {
+            sp = sp - 1; stk[sp - 1] = stk[sp - 1] + stk[sp]
+        } else if(op == OP_SUB) {
+            sp = sp - 1; stk[sp - 1] = stk[sp - 1] - stk[sp]
+        } else if(op == OP_MUL) {
+            sp = sp - 1; stk[sp - 1] = stk[sp - 1] * stk[sp]
+        } else if(op == OP_DIV) {
+            sp = sp - 1; stk[sp - 1] = stk[sp - 1] / stk[sp]
+        } else if(op == OP_DUP) {
+            stk[sp] = stk[sp - 1]; sp = sp + 1
+        } else if(op == OP_DEL) {
+            sp = sp - 1
+        } else if(op == OP_SWAP) {
+            let tmp = stk[sp - 1]; stk[sp - 1] = stk[sp - 2]; stk[sp - 2] = tmp
+        } else if(op == OP_SIGN) {
+            stk[sp - 1] = 0.0 - stk[sp - 1]
+        } else if(op == OP_SQUARE) {
+            let x = stk[sp - 1]; stk[sp - 1] = x * x
+        } else if(op == OP_CUBE) {
+            let x = stk[sp - 1]; stk[sp - 1] = x * x * x
+        } else if(op == OP_SQRT) {
+            stk[sp - 1] = unsafe { sqrt(stk[sp - 1]) }
+        } else if(op == OP_CBRT) {
+            stk[sp - 1] = unsafe { cbrt(stk[sp - 1]) }
+        } else if(op == OP_LN) {
+            stk[sp - 1] = unsafe { log(stk[sp - 1]) }
+        } else if(op == OP_SIN) {
+            stk[sp - 1] = unsafe { sin(stk[sp - 1]) }
+        } else if(op == OP_COS) {
+            stk[sp - 1] = unsafe { cos(stk[sp - 1]) }
+        } else if(op == OP_TAN) {
+            let x = stk[sp - 1]; stk[sp - 1] = unsafe { sin(x) / cos(x) }
+        } else if(op == OP_ARCSIN) {
+            stk[sp - 1] = unsafe { asin(stk[sp - 1]) }
+        } else if(op == OP_ARCCOS) {
+            stk[sp - 1] = unsafe { acos(stk[sp - 1]) }
+        } else if(op == OP_ARCTAN) {
+            stk[sp - 1] = unsafe { atan(stk[sp - 1]) }
+        } else if(op == OP_TANH) {
+            stk[sp - 1] = unsafe { tanh(stk[sp - 1]) }
+        } else if(op == OP_EXP) {
+            stk[sp - 1] = unsafe { exp(stk[sp - 1]) }
+        } else if(op == OP_POW) {
+            sp = sp - 1; stk[sp - 1] = unsafe { pow(stk[sp - 1], stk[sp]) }
+        } else if(op == OP_COPY) {
+            let id = cmd_get_idx(c);
+            let x = stk[sp - 1];
+            let mut k = 0usize;
+            while({ k < CLIPBOARD_SIZE }) {
+                if(not(clip_use[k])) { clip_use[k] = true; clip_idx[k] = id; clip_val[k] = x; k = CLIPBOARD_SIZE }
+                else { k = k + 1 }
+            }
+        } else when(op == OP_PASTE) {
+            let id = cmd_get_idx(c);
+            let (mut k, mut v) = (0usize, 0.0 / 0.0);
+            while({ k < CLIPBOARD_SIZE }) {
+                if(clip_use[k] and { clip_idx[k] == id }) { clip_use[k] = false; v = clip_val[k]; k = CLIPBOARD_SIZE }
+                else { k = k + 1 }
+            };
+            stk[sp] = v; sp = sp + 1
+        }
+    };
+    if(sp > 0) { stk[sp - 1] } else { 0.0 / 0.0 }
+}
+
+// Format a float cleanly to 6 decimal digits (no C printf dependency).
+pub fn fmt_f64(mut x: f64) -> String {
+    if(not(is_valid_f64(x))) { return(String::from("NaN"), @fmt_f64) };
+    let mut out = String::new();
+    when(x < 0.0) { out.push('-'); x = 0.0 - x };
+    let scaled = int(x * 1000000.0 + 0.5);
+    let whole = scaled / 1000000i64;
+    let frac = scaled % 1000000i64;
+    push_parts(&mut out, (whole, "."));
+    let mut d = 100000i64;
+    while({ d >= 1i64 }) {
+        let dig = (frac / d) % 10i64;
+        out.push(char(48 + dig) else { '0' });
+        d = d / 10i64
+    };
+    out
+}
+
+pub fn format_genome_inline(cmds: &Vec<u64>, labels: &Vec<String>) -> String {
+    let mut out = String::new();
+    for_n(cmds.len()) { i =>
+        let c = cmds[i];
+        let op = cmd_op(c);
+        when(i > 0) { out.push_str("; ") };
+        out.push_str(op_name(op));
+        if(op == OP_CONST) {
+            out.push(' '); out.push_str(fmt_f64(cmd_get_const(c) as f64).as_str())
+        } else if(op == OP_LOAD) {
+            let idx = cmd_get_idx(c) as usize;
+            let lbl = if(idx < labels.len()) { labels[idx].as_str() } else { "x" };
+            push_parts(&mut out, (" ", lbl, ":", idx))
+        } else when(op == OP_COPY or { op == OP_PASTE }) {
+            push_parts(&mut out, (" @", cmd_get_idx(c) as usize))
+        }
+    };
+    out
+}
+
+pub fn format_genome_latex(cmds: &Vec<u64>, labels: &Vec<String>) -> String {
+    let mut stk: Vec<String> = Vec::new();
+    let mut clip: Vec<(u32, String)> = Vec::new();
+    for_n(cmds.len()) { i =>
+        let c = cmds[i];
+        let op = cmd_op(c);
+        if(op == OP_LOAD) {
+            let idx = cmd_get_idx(c) as usize;
+            Vec::push(&mut stk, if(idx < labels.len()) { clone(&labels[idx]) } else { str_cat(("x_", idx)) })
+        } else if(op == OP_CONST) {
+            Vec::push(&mut stk, fmt_f64(cmd_get_const(c) as f64))
+        } else if(op == OP_DUP) {
+            let top = if(stk.len() > 0) { clone(&stk[stk.len() - 1]) } else { String::from("0") };
+            Vec::push(&mut stk, top)
+        } else if(op == OP_DEL) {
+            let _ = Vec::pop(&mut stk); ()
+        } else if(op == OP_SWAP) {
+            let a = Vec::pop(&mut stk) else { String::from("0") };
+            let b = Vec::pop(&mut stk) else { String::from("0") };
+            Vec::push(&mut stk, a); Vec::push(&mut stk, b)
+        } else if(op == OP_COPY) {
+            let top = if(stk.len() > 0) { clone(&stk[stk.len() - 1]) } else { String::from("0") };
+            Vec::push(&mut clip, (cmd_get_idx(c), top))
+        } else if(op == OP_PASTE) {
+            let id = cmd_get_idx(c);
+            let mut found = String::from("?");
+            for_n(clip.len()) { k => let pair = &clip[k]; when(pair.0 == id) { found = clone(&pair.1) } };
+            Vec::push(&mut stk, found)
+        } else if(op == OP_ADD or { op == OP_SUB } or { op == OP_MUL } or { op == OP_DIV } or { op == OP_POW }) {
+            let x = Vec::pop(&mut stk) else { String::from("0") };
+            let y = Vec::pop(&mut stk) else { String::from("0") };
+            let s = if(op == OP_ADD) { str_cat(("(", y.as_str(), " + ", x.as_str(), ")")) }
+                else if(op == OP_SUB) { str_cat(("(", y.as_str(), " - ", x.as_str(), ")")) }
+                else if(op == OP_MUL) { str_cat(("(", y.as_str(), " \\cdot ", x.as_str(), ")")) }
+                else if(op == OP_DIV) { str_cat(("\\frac{", y.as_str(), "}{", x.as_str(), "}")) }
+                else { str_cat(("(", y.as_str(), "^{", x.as_str(), "})")) };
+            Vec::push(&mut stk, s)
+        } else {
+            let x = Vec::pop(&mut stk) else { String::from("0") };
+            let s = if(op == OP_SIGN) { str_cat(("(-", x.as_str(), ")")) }
+                else if(op == OP_SQUARE) { str_cat(("(", x.as_str(), "^2)")) }
+                else if(op == OP_CUBE) { str_cat(("(", x.as_str(), "^3)")) }
+                else if(op == OP_SQRT) { str_cat(("\\sqrt{", x.as_str(), "}")) }
+                else if(op == OP_CBRT) { str_cat(("\\sqrt[3]{", x.as_str(), "}")) }
+                else if(op == OP_LN) { str_cat(("\\ln(", x.as_str(), ")")) }
+                else if(op == OP_EXP) { str_cat(("e^{", x.as_str(), "}")) }
+                else if(op == OP_SIN) { str_cat(("\\sin(", x.as_str(), ")")) }
+                else if(op == OP_COS) { str_cat(("\\cos(", x.as_str(), ")")) }
+                else if(op == OP_TAN) { str_cat(("\\tan(", x.as_str(), ")")) }
+                else if(op == OP_ARCSIN) { str_cat(("\\arcsin(", x.as_str(), ")")) }
+                else if(op == OP_ARCCOS) { str_cat(("\\arccos(", x.as_str(), ")")) }
+                else if(op == OP_ARCTAN) { str_cat(("\\arctan(", x.as_str(), ")")) }
+                else { str_cat(("\\tanh(", x.as_str(), ")")) };
+            Vec::push(&mut stk, s)
+        }
+    };
+    Vec::pop(&mut stk) else { String::from("0") }
+}
