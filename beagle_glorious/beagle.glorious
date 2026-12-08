@@ -6,7 +6,7 @@
 // Usage:
 //   beagle [RunFeynman=1..100] [Quadratic] [Circle] [Benchmark] [StdFit]
 //          [StopAfterBirths=N] [StopAfterSec=N] [StopAfterMin=N] [ResetAfterBirths=N]
-//          [ColonySize=N] [MaxGen=N] [Seed=N] [LogEverySec=N] [Quiet] [--test]
+//          [ColonySize=N] [MaxGen=N] [Seed=N] [Gpu=0,1|all] [LogEverySec=N] [Quiet] [--test]
 
 pub mod vm;
 pub mod genome;
@@ -32,6 +32,26 @@ fn parse_usize_clean(s: &str, fallback: usize) -> usize {
         else when(c != 95) { return(fallback, @parse_usize_clean) }
     };
     if(any) { acc } else { fallback }
+}
+
+fn parse_gpu_list(s: &str) -> Vec<i32> {
+    if(s == "all" or { s == "ALL" } or { s == "*" }) {
+        Vec::from_array([-1i32])
+    } else {
+        let mut out: Vec<i32> = Vec::new();
+        let bs = s.as_bytes();
+        let (mut acc, mut any) = (0i32, false);
+        for_n(bs.len() + 1) { i =>
+            let is_sep = i == bs.len() or { int(bs[i]) == 44 };
+            if(is_sep) {
+                when(any) { Vec::push(&mut out, acc); acc = 0i32; any = false }
+            } else {
+                let c = int(bs[i]);
+                when(c >= 48 and { c <= 57 }) { acc = acc * 10i32 + ((c - 48) as i32); any = true }
+            }
+        };
+        if(out.len() == 0) { Vec::from_array([0i32]) } else { out }
+    }
 }
 
 fn run_self_tests() -> Bool / {std::host::Console} {
@@ -86,6 +106,7 @@ fn main() {
         let (mut problem_id, mut colony_override, mut stop_births, mut stop_sec, mut max_gen) = (1usize, 0usize, 0usize, 0usize, 1000000usize);
         let (mut reset_births, mut log_every_sec) = (600000000usize, 0usize);
         let (mut use_corr, mut test_only, mut quiet, mut seed) = (true, false, false, 1337u64);
+        let mut gpus: Vec<i32> = Vec::from_array([0i32]);
         for_range(1, a.len()) { i =>
             let s = a[i].as_str();
             if(s == "--test") { test_only = true }
@@ -102,6 +123,10 @@ fn main() {
             else if(s.starts_with("LogEverySec=")) { log_every_sec = parse_usize_clean(s.slice(12, s.len()), 0) }
             else if(s.starts_with("ColonySize=")) { colony_override = parse_usize_clean(s.slice(11, s.len()), 0) }
             else if(s.starts_with("MaxGen=")) { max_gen = parse_usize_clean(s.slice(7, s.len()), 1000000) }
+            else if(s.starts_with("Gpu=") or { s.starts_with("gpu=") }) { gpus = parse_gpu_list(s.slice(4, s.len())) }
+            else if(s.starts_with("Gpus=") or { s.starts_with("gpus=") }) { gpus = parse_gpu_list(s.slice(5, s.len())) }
+            else if(s.starts_with("--gpu=")) { gpus = parse_gpu_list(s.slice(6, s.len())) }
+            else if(s.starts_with("--gpus=")) { gpus = parse_gpu_list(s.slice(7, s.len())) }
             else when(s.starts_with("Seed=")) { seed = parse_usize_clean(s.slice(5, s.len()), 1337) as u64 }
         };
         when(seed == 0u64) { seed = (monotonic() as u64) };
@@ -113,7 +138,7 @@ fn main() {
             let spec = make_problem(problem_id, colony_override, use_corr);
             let cfg = RunConfig {
                 stop_after_births: stop_births, stop_after_sec: stop_sec, max_generations: max_gen,
-                reset_after_births: reset_births, log_every_sec: log_every_sec, seed: seed, quiet: quiet
+                reset_after_births: reset_births, log_every_sec: log_every_sec, seed: seed, gpus: gpus, quiet: quiet
             };
             let res = handle { train_beagle(&spec, &cfg) }() {
                 r => r,

@@ -578,9 +578,10 @@ pub fn beagle_eval_std(
     }
 }
 
-// ---------------------------------------------------------------- Affine `Use<[0, 1]>` Host GPU Evaluator
+// ---------------------------------------------------------------- Affine `Use<[0, 1]>` Host GPU Evaluator & Multi-GPU Pool
 
 pub struct GpuEvaluator {
+    pub ordinal: i32,
     ctx: CudaCtx,
     module: CudaModule,
     fn_corr: CudaFunc,
@@ -596,29 +597,40 @@ pub struct GpuEvaluator {
 }
 impl Use<[0, 1]> for GpuEvaluator {}
 
-pub fn open_gpu(max_exps: usize, max_inputs: usize, batch_orgs_cap: usize, batch_cmds_cap: usize) -> Result<GpuEvaluator, String> {
-    let ctx = match(CudaCtx::new(0i32)) { Ok(c) => c, Err(rc) => return(Err(str_cat(("CUDA init failed: ", rc as i64))), @open_gpu) };
+pub struct GpuPool {
+    devs: Vec<GpuEvaluator>,
+    pub summary: String
+}
+impl Use<[0, 1]> for GpuPool {}
+
+pub fn open_gpu_on(ordinal: i32, max_exps: usize, max_inputs: usize, batch_orgs_cap: usize, batch_cmds_cap: usize) -> Result<GpuEvaluator, String> {
+    let ctx = match(CudaCtx::new(ordinal)) { Ok(c) => c, Err(rc) => return(Err(str_cat(("CUDA init failed on gpu=", ordinal as i64, ": ", rc as i64))), @open_gpu_on) };
     let dev_name = ctx.device_name();
     let module = match(ctx.load_embedded()) {
         Ok(m) => m,
-        Err((rc, log)) => let _ = ctx.destroy(); return(Err(str_cat(("PTX load failed (", rc as i64, "): ", log.as_str()))), @open_gpu)
+        Err((rc, log)) => let _ = ctx.destroy(); return(Err(str_cat(("PTX load failed on gpu=", ordinal as i64, " (", rc as i64, "): ", log.as_str()))), @open_gpu_on)
     };
-    let fn_corr = match(module.get_func("beagle_eval_corr")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_eval_corr: ", rc as i64))), @open_gpu) };
-    let fn_std = match(module.get_func("beagle_eval_std")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_eval_std: ", rc as i64))), @open_gpu) };
-    let d_starts = match(DeviceBuf::alloc((batch_orgs_cap + 1) * 4)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc starts failed: ", rc as i64))), @open_gpu) };
-    let d_cmds = match(DeviceBuf::alloc(batch_cmds_cap * 8)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc cmds failed: ", rc as i64))), @open_gpu) };
-    let d_inputs = match(DeviceBuf::alloc(max_exps * max_inputs * 4)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc inputs failed: ", rc as i64))), @open_gpu) };
-    let d_targets = match(DeviceBuf::alloc(max_exps * 4)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc targets failed: ", rc as i64))), @open_gpu) };
-    let d_rewards = match(DeviceBuf::alloc(batch_orgs_cap * 4)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc rewards failed: ", rc as i64))), @open_gpu) };
+    let fn_corr = match(module.get_func("beagle_eval_corr")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_eval_corr: ", rc as i64))), @open_gpu_on) };
+    let fn_std = match(module.get_func("beagle_eval_std")) { Ok(f) => f, Err(rc) => return(Err(str_cat(("missing beagle_eval_std: ", rc as i64))), @open_gpu_on) };
+    let d_starts = match(DeviceBuf::alloc((batch_orgs_cap + 1) * 4)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc starts failed: ", rc as i64))), @open_gpu_on) };
+    let d_cmds = match(DeviceBuf::alloc(batch_cmds_cap * 8)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc cmds failed: ", rc as i64))), @open_gpu_on) };
+    let d_inputs = match(DeviceBuf::alloc(max_exps * max_inputs * 4)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc inputs failed: ", rc as i64))), @open_gpu_on) };
+    let d_targets = match(DeviceBuf::alloc(max_exps * 4)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc targets failed: ", rc as i64))), @open_gpu_on) };
+    let d_rewards = match(DeviceBuf::alloc(batch_orgs_cap * 4)) { Ok(b) => b, Err(rc) => return(Err(str_cat(("alloc rewards failed: ", rc as i64))), @open_gpu_on) };
     Ok(GpuEvaluator {
-        ctx: ctx, module: module, fn_corr: fn_corr, fn_std: fn_std,
+        ordinal: ordinal, ctx: ctx, module: module, fn_corr: fn_corr, fn_std: fn_std,
         d_starts: d_starts, d_cmds: d_cmds, d_inputs: d_inputs, d_targets: d_targets, d_rewards: d_rewards,
         batch_orgs_cap: batch_orgs_cap, batch_cmds_cap: batch_cmds_cap, device_name: dev_name
     })
 }
 
+pub fn open_gpu(max_exps: usize, max_inputs: usize, batch_orgs_cap: usize, batch_cmds_cap: usize) -> Result<GpuEvaluator, String> {
+    open_gpu_on(0i32, max_exps, max_inputs, batch_orgs_cap, batch_cmds_cap)
+}
+
 pub fn close_gpu(ev: GpuEvaluator) {
-    let GpuEvaluator { ctx, module, fn_corr: _, fn_std: _, d_starts, d_cmds, d_inputs, d_targets, d_rewards, batch_orgs_cap: _, batch_cmds_cap: _, device_name: _ } = ev;
+    let GpuEvaluator { ordinal: _, ctx, module, fn_corr: _, fn_std: _, d_starts, d_cmds, d_inputs, d_targets, d_rewards, batch_orgs_cap: _, batch_cmds_cap: _, device_name: _ } = ev;
+    let _ = ctx.set_current();
     let _ = d_starts.free();
     let _ = d_cmds.free();
     let _ = d_inputs.free();
@@ -628,43 +640,82 @@ pub fn close_gpu(ev: GpuEvaluator) {
     let _ = ctx.destroy(); ()
 }
 
-pub fn score_colony_gpu(
+pub fn open_gpu_pool(ordinals: &Vec<i32>, max_exps: usize, max_inputs: usize, batch_orgs_cap: usize, batch_cmds_cap: usize) -> Result<GpuPool, String> {
+    let mut ords: Vec<i32> = Vec::new();
+    if(ordinals.len() == 0) {
+        Vec::push(&mut ords, 0i32)
+    } else if(ordinals.len() == 1 and { ordinals[0] < 0i32 }) {
+        let cnt = match(CudaCtx::device_count()) {
+            Ok(c) => c,
+            Err(rc) => return(Err(str_cat(("cuDeviceGetCount failed: ", rc as i64))), @open_gpu_pool)
+        };
+        when(cnt <= 0i32) { return(Err(String::from("no CUDA GPUs found")), @open_gpu_pool) };
+        let mut i = 0i32;
+        while({ i < cnt }) { Vec::push(&mut ords, i); i = i + 1i32 }
+    } else {
+        for_n(ordinals.len()) { i => Vec::push(&mut ords, ordinals[i]) }
+    };
+
+    let mut devs: Vec<GpuEvaluator> = Vec::with_capacity(ords.len());
+    let mut names = String::new();
+    for_n(ords.len()) { i =>
+        match(open_gpu_on(ords[i], max_exps, max_inputs, batch_orgs_cap, batch_cmds_cap)) {
+            Ok(ev) =>
+                when(i > 0) { names.push_str(", ") };
+                names.push_str(str_cat((ev.ordinal as i64, ":", ev.device_name.as_str())).as_str());
+                Vec::push(&mut devs, ev),
+            Err(e) =>
+                while({ devs.len() > 0 }) {
+                    match(Vec::pop(&mut devs)) { Some(d) => close_gpu(d), None => () }
+                };
+                return(Err(e), @open_gpu_pool)
+        }
+    };
+    let summary = if(devs.len() == 1) {
+        str_cat(("1 ", devs[0].device_name.as_str(), " (gpu=", devs[0].ordinal as i64, ")"))
+    } else {
+        str_cat((devs.len(), " GPUs [", names.as_str(), "]"))
+    };
+    Ok(GpuPool { devs: devs, summary: summary })
+}
+
+pub fn close_gpu_pool(pool: GpuPool) {
+    let GpuPool { devs, summary: _ } = pool;
+    let mut ds = devs;
+    while({ ds.len() > 0 }) {
+        match(Vec::pop(&mut ds)) { Some(d) => close_gpu(d), None => () }
+    }
+}
+
+fn score_range_gpu(
     ev: &GpuEvaluator,
-    col: &mut Colony,
+    col: &Colony,
+    starts_base: usize,
+    cmds_base: usize,
+    scores_base: usize,
     inputs: &Vec<f32>,
     targets: &Vec<f32>,
     n_inputs: usize,
     n_exps: usize,
-    use_corr: Bool
+    use_corr: Bool,
+    org_lo: usize,
+    org_hi: usize
 ) -> Result<(), String> {
-    let n = col.count;
-    let cur_sl = col.scores.len();
-    if(cur_sl < n) {
-        Vec::reserve(&mut col.scores, n - cur_sl);
-        let mut k = cur_sl;
-        while({ k < n }) { Vec::push(&mut col.scores, 0i32); k = k + 1 }
-    } else when(cur_sl > n) {
-        Vec::truncate(&mut col.scores, n)
-    };
-    when(n == 0) { return(Ok(()), @score_colony_gpu) };
+    when(org_hi <= org_lo) { return(Ok(()), @score_range_gpu) };
+    match(ev.ctx.set_current()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("set_current gpu=", ev.ordinal as i64, ": ", rc as i64))), @score_range_gpu) };
+    match(ev.d_inputs.upload_f32(inputs)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("upload inputs: ", rc as i64))), @score_range_gpu) };
+    match(ev.d_targets.upload_f32(targets)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("upload targets: ", rc as i64))), @score_range_gpu) };
 
-    match(ev.d_inputs.upload_f32(inputs)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("upload inputs: ", rc as i64))), @score_colony_gpu) };
-    match(ev.d_targets.upload_f32(targets)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("upload targets: ", rc as i64))), @score_colony_gpu) };
-
-    let starts_base = ptr_address(ptr_const(Vec::as_mut_ptr(&col.starts)));
-    let cmds_base = ptr_address(ptr_const(Vec::as_mut_ptr(&col.cmds)));
-    let scores_base = ptr_address(ptr_const(Vec::as_mut_ptr(&col.scores)));
     let func = if(use_corr) { ev.fn_corr } else { ev.fn_std };
-
-    let mut org_start = 0usize;
-    while({ org_start < n }) {
+    let mut org_start = org_lo;
+    while({ org_start < org_hi }) {
         let cmd_start = col.starts[org_start] as usize;
         let mut org_end = org_start;
         let mut filling = true;
-        while({ filling and { org_end < n } and { (org_end - org_start) < ev.batch_orgs_cap } }) {
+        while({ filling and { org_end < org_hi } and { (org_end - org_start) < ev.batch_orgs_cap } }) {
             let next_cmd_end = col.starts[org_end + 1] as usize;
             if(next_cmd_end - cmd_start > ev.batch_cmds_cap) {
-                if(org_end == org_start) { return(Err(String::from("single organism exceeds cmd cap")), @score_colony_gpu) }
+                if(org_end == org_start) { return(Err(String::from("single organism exceeds cmd cap")), @score_range_gpu) }
                 else { filling = false }
             } else {
                 org_end = org_end + 1
@@ -675,8 +726,8 @@ pub fn score_colony_gpu(
         let batch_cmds = cmd_end - cmd_start;
 
         // Zero-copy slice DMA directly from SoA Colony arena!
-        match(ev.d_starts.upload_raw(starts_base + org_start * 4, (batch_n + 1) * 4)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("upload starts: ", rc as i64))), @score_colony_gpu) };
-        match(ev.d_cmds.upload_raw(cmds_base + cmd_start * 8, batch_cmds * 8)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("upload cmds: ", rc as i64))), @score_colony_gpu) };
+        match(ev.d_starts.upload_raw(starts_base + org_start * 4, (batch_n + 1) * 4)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("upload starts: ", rc as i64))), @score_range_gpu) };
+        match(ev.d_cmds.upload_raw(cmds_base + cmd_start * 8, batch_cmds * 8)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("upload cmds: ", rc as i64))), @score_range_gpu) };
 
         let mut params = Vec::from_array([
             ev.d_starts.dptr,
@@ -688,11 +739,95 @@ pub fn score_colony_gpu(
             n_exps as u64,
             cmd_start as u64
         ]);
-        match(func.launch_1d(batch_n as u32, n_exps as u32, 0u32, &mut params)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("launch: ", rc as i64))), @score_colony_gpu) };
-        match(ev.ctx.sync()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("sync: ", rc as i64))), @score_colony_gpu) };
-        match(ev.d_rewards.download_raw(scores_base + org_start * 4, batch_n * 4)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("download rewards: ", rc as i64))), @score_colony_gpu) };
+        match(func.launch_1d(batch_n as u32, n_exps as u32, 0u32, &mut params)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("launch: ", rc as i64))), @score_range_gpu) };
+        match(ev.ctx.sync()) { Ok(_) => (), Err(rc) => return(Err(str_cat(("sync: ", rc as i64))), @score_range_gpu) };
+        match(ev.d_rewards.download_raw(scores_base + org_start * 4, batch_n * 4)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("download rewards: ", rc as i64))), @score_range_gpu) };
 
         org_start = org_end
     };
     Ok(())
+}
+
+fn score_gpus_par(
+    devs: &Vec<GpuEvaluator>,
+    col: &Colony,
+    starts_base: usize,
+    cmds_base: usize,
+    scores_base: usize,
+    inputs: &Vec<f32>,
+    targets: &Vec<f32>,
+    n_inputs: usize,
+    n_exps: usize,
+    use_corr: Bool,
+    g_lo: usize,
+    g_hi: usize,
+    n_gpus: usize,
+    total_orgs: usize
+) -> Result<(), String> {
+    if(g_hi <= g_lo) { Ok(()) }
+    else if(g_hi - g_lo == 1) {
+        let org_lo = (g_lo * total_orgs) / n_gpus;
+        let org_hi = ((g_lo + 1) * total_orgs) / n_gpus;
+        score_range_gpu(&devs[g_lo], col, starts_base, cmds_base, scores_base, inputs, targets, n_inputs, n_exps, use_corr, org_lo, org_hi)
+    } else {
+        let mid = g_lo + (g_hi - g_lo) / 2;
+        let mut rl: Result<(), String> = Ok(());
+        let mut rr: Result<(), String> = Ok(());
+        unsafe { par_join(
+            fn() -> i64 { rl = score_gpus_par(devs, col, starts_base, cmds_base, scores_base, inputs, targets, n_inputs, n_exps, use_corr, g_lo, mid, n_gpus, total_orgs); 0 },
+            fn() -> i64 { rr = score_gpus_par(devs, col, starts_base, cmds_base, scores_base, inputs, targets, n_inputs, n_exps, use_corr, mid, g_hi, n_gpus, total_orgs); 0 }
+        ) };
+        match(rl) { Err(e) => Err(e), Ok(_) => rr }
+    }
+}
+
+fn ensure_scores_len(col: &mut Colony) {
+    let n = col.count;
+    let cur_sl = col.scores.len();
+    if(cur_sl < n) {
+        Vec::reserve(&mut col.scores, n - cur_sl);
+        let mut k = cur_sl;
+        while({ k < n }) { Vec::push(&mut col.scores, 0i32); k = k + 1 }
+    } else when(cur_sl > n) {
+        Vec::truncate(&mut col.scores, n)
+    }
+}
+
+pub fn score_colony_gpu(
+    ev: &GpuEvaluator,
+    col: &mut Colony,
+    inputs: &Vec<f32>,
+    targets: &Vec<f32>,
+    n_inputs: usize,
+    n_exps: usize,
+    use_corr: Bool
+) -> Result<(), String> {
+    ensure_scores_len(col);
+    when(col.count == 0) { return(Ok(()), @score_colony_gpu) };
+    let starts_base = ptr_address(ptr_const(Vec::as_mut_ptr(&col.starts)));
+    let cmds_base = ptr_address(ptr_const(Vec::as_mut_ptr(&col.cmds)));
+    let scores_base = ptr_address(ptr_const(Vec::as_mut_ptr(&col.scores)));
+    score_range_gpu(ev, &*col, starts_base, cmds_base, scores_base, inputs, targets, n_inputs, n_exps, use_corr, 0, col.count)
+}
+
+pub fn score_colony_gpus(
+    pool: &GpuPool,
+    col: &mut Colony,
+    inputs: &Vec<f32>,
+    targets: &Vec<f32>,
+    n_inputs: usize,
+    n_exps: usize,
+    use_corr: Bool
+) -> Result<(), String> {
+    ensure_scores_len(col);
+    when(col.count == 0) { return(Ok(()), @score_colony_gpus) };
+    let starts_base = ptr_address(ptr_const(Vec::as_mut_ptr(&col.starts)));
+    let cmds_base = ptr_address(ptr_const(Vec::as_mut_ptr(&col.cmds)));
+    let scores_base = ptr_address(ptr_const(Vec::as_mut_ptr(&col.scores)));
+    let ng = pool.devs.len();
+    if(ng == 1) {
+        score_range_gpu(&pool.devs[0], &*col, starts_base, cmds_base, scores_base, inputs, targets, n_inputs, n_exps, use_corr, 0, col.count)
+    } else {
+        score_gpus_par(&pool.devs, &*col, starts_base, cmds_base, scores_base, inputs, targets, n_inputs, n_exps, use_corr, 0, ng, ng, col.count)
+    }
 }

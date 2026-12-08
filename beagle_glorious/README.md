@@ -6,12 +6,12 @@ A ground-up, idiomatic pure-Glorious rewrite of Noblis's [BEAGLE](https://github
 
 | Module | LOC | Highlights |
 |---|---:|---|
-| [vm/vm.glorious](vm/vm.glorious) | 343 | `Use<[0, *]>` GPU-native packed 8-byte `u64` bytecode `Cmd`, exact `f64` CPU VM, inline & LaTeX formula renderer |
-| [genome/genome.glorious](genome/genome.glorious) | 544 | Algebraic `[1, 1] effect Rng`, O(1) pre-bucketed `OpTable`, O(L) 13-rule peephole optimizer, flat GPU-ready SoA `Colony`, 24-way `par_join` builder |
-| [gpu/gpu.glorious](gpu/gpu.glorious) | 628 | `#[gpu_kernel] #[launch_bounds(512, 2)] #[smem(2048)] #[fast_math]` PTX kernels, cooperative smem bytecode cache, 2-tier 8-register TOS + `#[inline(never)]` `.local` fallback, packed fused warp-shuffle reductions, affine `Use<[0, 1]>` `GpuEvaluator` |
-| [engine/engine.glorious](engine/engine.glorious) | 462 | Algebraic `effect Notify`, O(N) Pareto Front 0 + O(1)-lookup Microcosm Pareto Layer table, parallel reproduction, CPU `f64` linear regression & 128-point validation |
-| [problems/problems.glorious](problems/problems.glorious) | 104 | Complete AI Feynman 100 (`Eq1`–`Eq100` in [feynman100.glorious](problems/feynman100/feynman100.glorious)), `QuadraticEq`, `AreaOfCircle`, `Benchmark` |
-| [beagle.glorious](beagle.glorious) | 128 | CLI entry point (`RunFeynman=1..100`, `StopAfterMin/Sec/Births`, `ResetAfterBirths`, `LogEverySec`, `Seed`) & exact `Eq1`/`Eq44`/`Eq90` `128/128` self-test (`--test`) |
+| [vm.glorious](vm.glorious) | 343 | `Use<[0, *]>` GPU-native packed 8-byte `u64` bytecode `Cmd`, exact `f64` CPU VM, inline & LaTeX formula renderer |
+| [genome.glorious](genome.glorious) | 544 | Algebraic `[1, 1] effect Rng`, O(1) pre-bucketed `OpTable`, O(L) 13-rule peephole optimizer, flat GPU-ready SoA `Colony`, 24-way `par_join` builder |
+| [gpu.glorious](gpu.glorious) | 780 | `#[gpu_kernel] #[launch_bounds(512, 2)] #[smem(2048)] #[fast_math]` PTX kernels using `std::num::FastF32` operators, cooperative smem bytecode cache, 2-tier 8-register TOS + `#[inline(never)]` `.local` fallback, packed fused warp-shuffle reductions, affine `Use<[0, 1]>` multi-GPU `GpuPool` (`Gpu=0,1` / `Gpu=all`) |
+| [engine.glorious](engine.glorious) | 934 | Algebraic `effect Notify`, O(N) Pareto Front 0 + O(1)-lookup Microcosm Pareto Layer table, parallel reproduction, CPU `f64` linear regression & 128-point validation |
+| [problems.glorious](problems.glorious) | 104 | Complete AI Feynman 100 (`Eq1`–`Eq100` in [problems/feynman100.glorious](problems/feynman100.glorious)), `QuadraticEq`, `AreaOfCircle`, `Benchmark` |
+| [beagle.glorious](beagle.glorious) | 150 | CLI entry point (`RunFeynman=1..100`, `StopAfterMin/Sec/Births`, `ResetAfterBirths`, `Gpu=0,1\|all`, `LogEverySec`, `Seed`) & exact `Eq1`/`Eq44`/`Eq90` `128/128` self-test (`--test`) |
 
 ## Key v4 Upgrades (Zero-Saturation GPU + Fast Deep-Script VM + Exact Noblis Engine)
 1. **Zero-Saturation Orthogonal-Residual GPU Correlation (`gpu.glorious`):** Computes $u = 1 - r^2 = \sum (dy_i - \frac{s_{xy}}{s_{xx}} dx_i)^2 / s_{yy}$ via hardware `fma.rn.f32` and subtracts the exact integer deficit $512{,}000{,}000 - \text{round}(512{,}000{,}000 \cdot u(4 - u(6 - u(4 - u))))$ — full FP32 speed with single-integer resolution down to $1 - r^2 \sim 10^{-10}$ (zero `f32` saturation near `512,000,000`).
@@ -39,7 +39,7 @@ Exact solo benchmark on **BEAGLE v4** (full Noblis length-100 initial organism d
 | **Total Wall-Clock (`Eq1`, `128/128 VERIFIED` Gen 1)** | `40.99 s` | **`32.46 s`** (`32,146 ms` internal) | — | **1.26× faster** |
 | **128-pt Validation (0.1% tol, `--test` & `Eq1`)** | `128 / 128` | **`128 / 128`** | **`128 / 128`** | 100% pass |
 
-> **Note on v4 vs earlier v2 timings:** BEAGLE v4 matches Noblis's full length-100 initial organism distribution (`243.3M` commands across 5M organisms + birth-time O(L) constant folding + all 100 AI Feynman equations in [feynman100.glorious](problems/feynman100/feynman100.glorious)), making 5M initialization and full 5M reproduction heavier than earlier short-script prototypes while cutting 2.56B-run GPU scoring down to **`0.89–0.90 s` (`4.47–4.49×` faster than C# + ILGPU)** and cold zero-LLVM x86-64 + PTX builds to **`0.41 s` (`12.3×` faster than `dotnet build -c Release`)**.
+> **Note on v4 vs earlier v2 timings:** BEAGLE v4 matches Noblis's full length-100 initial organism distribution (`243.3M` commands across 5M organisms + birth-time O(L) constant folding + all 100 AI Feynman equations in [problems/feynman100.glorious](problems/feynman100.glorious)), making 5M initialization and full 5M reproduction heavier than earlier short-script prototypes while cutting 2.56B-run GPU scoring down to **`0.89–0.90 s` (`4.47–4.49×` faster than C# + ILGPU)** and cold zero-LLVM x86-64 + PTX builds to **`0.41 s` (`12.3×` faster than `dotnet build -c Release`)**.
 
 ### Why Glorious Is Faster Than C# + ILGPU
 
@@ -74,8 +74,10 @@ GLORIOUS_BACKEND=x86 glorious2 native /path/to/beagle-glorious/beagle_glorious/b
 # Self-test CPU VM + LaTeX renderer
 ./beagle-glo --test
 
-# Full 5M-organism Feynman Eq1 benchmark
+# Full 5M-organism Feynman Eq1 benchmark (single GPU or multi-GPU!)
 ./beagle-glo RunFeynman=1 StopAfterBirths=2000000
+./beagle-glo RunFeynman=44 StopAfterMin=10 Gpu=0,1
+./beagle-glo RunFeynman=44 StopAfterMin=10 Gpu=all
 
 # Other problems & options
 ./beagle-glo Circle ColonySize=50000 StopAfterBirths=500000 MaxGen=10

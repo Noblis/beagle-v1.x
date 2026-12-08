@@ -18,7 +18,7 @@ use crate::genome::{
     with_rng, next_u64, splitmix_step, rng_usize, rng_f32, rng_f64,
     mutate_script_s, crossover_scripts, create_initial_colony
 };
-use crate::gpu::{GpuEvaluator, open_gpu, close_gpu, score_colony_gpu};
+use crate::gpu::{GpuPool, open_gpu_pool, close_gpu_pool, score_colony_gpus};
 use crate::problems::{ProblemSpec, sample_experiments};
 
 const MICROCOSM_SIZE: usize = 100;
@@ -45,6 +45,7 @@ pub struct RunConfig {
     pub reset_after_births: usize,
     pub log_every_sec: usize,
     pub seed: u64,
+    pub gpus: Vec<i32>,
     pub quiet: Bool
 }
 
@@ -628,13 +629,13 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
 
     let batch_orgs = 2500000usize;
     let batch_cmds = 100000000usize;
-    let gpu = match(open_gpu(n_exps, ni, batch_orgs, batch_cmds)) {
+    let gpu = match(open_gpu_pool(&cfg.gpus, n_exps, ni, batch_orgs, batch_cmds)) {
         Ok(g) => g,
         Err(e) => return(Err(e), @train_beagle)
     };
     let fit_name = if(spec.use_corr_fit) { "CorrelationFitFunc" } else { "StdFitFunc" };
     when(not(cfg.quiet)) {
-        on_log(str_cat(("Glorious BEAGLE v2: Running ", spec.name.as_str(), "-", fit_name, " on ", workers, " CPU(s) & 1 ", gpu.device_name.as_str(), " (seed=", cfg.seed as i64, ")")))
+        on_log(str_cat(("Glorious BEAGLE v4: Running ", spec.name.as_str(), "-", fit_name, " on ", workers, " CPU(s) & ", gpu.summary.as_str(), " (seed=", cfg.seed as i64, ")")))
     };
 
     let op_tbl = build_op_table(&spec.allowed_ops, spec.n_adjunct);
@@ -674,7 +675,7 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
         };
 
         let t_gpu0 = monotonic();
-        match(score_colony_gpu(&gpu, &mut col, &inputs, &targets, ni, n_exps, spec.use_corr_fit)) {
+        match(score_colony_gpus(&gpu, &mut col, &inputs, &targets, ni, n_exps, spec.use_corr_fit)) {
             Ok(_) => (),
             Err(e) => err_msg = e; done = true
         };
@@ -888,7 +889,7 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
     free_colony(&mut col);
     free_colony(&mut next_col);
     hof_free_all(&mut hof);
-    close_gpu(gpu);
+    close_gpu_pool(gpu);
     when(not(err_msg.is_empty())) { return(Err(err_msg), @train_beagle) };
 
     let (final_cmds, v_pass, v_tot) = if(best_ever.verified) {
