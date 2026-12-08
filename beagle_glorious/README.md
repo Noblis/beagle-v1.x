@@ -21,24 +21,25 @@ A ground-up, idiomatic pure-Glorious rewrite of Noblis's [BEAGLE](https://github
 
 ## AI Feynman 100 & Hard-Equation Results (RTX 3080)
 - **All 100 AI Feynman Equations (`StopAfterSec=45`, 1 pass each):** **`85 / 100 VERIFIED`** (`128/128` at 0.1% tol) in 38m 11s (median `14.8s`, see [feynman100_glorious.tsv](feynman100_glorious.tsv)). On `Eq1`–`Eq61` head-to-head under the same ~45s cap: **Glorious `50/61 (82.0%)`** vs **C# + ILGPU `27/61 (44.3%)`** (`23` Glorious-only, `0` C#-only).
-- **Hard 10-Minute Benchmark (`Eq44` Planck's Radiation Law & `Eq90` Fermi's Golden Rule, v4):**
-  - **`Eq90`:** `VERIFIED 128/128` in **`4m 42.8s`** (`3,542` gens, `1.25B` births, score `511,999,999 / 512,000,000`).
-  - **`Eq44`:** `VERIFIED 128/128` in **`4m 31.9s`** (`3,566` gens, `1.26B` births, score `511,999,984 / 512,000,000`) and **`7m 11.5s`** (`4,241` gens, `1.55B` births).
+- **Hard 10-Minute Benchmark (`Eq44` Planck's Radiation Law & `Eq90` Fermi's Golden Rule, 10×10m v4 sweep, see [eq44_eq90_v4_10x10m.tsv](eq44_eq90_v4_10x10m.tsv)):** **`5 / 20` exact `128/128` verifications** within 10 minutes each (`StopAfterMin=10`, 10 seeds per equation):
+  - **`Eq44` (Planck's Radiation Law):** **`2 / 10 VERIFIED`** (`128/128` at 0.1% tol) in **`4m 31.9s`** (`3,566` gens, `1.26B` births, score `511,999,984 / 512,000,000`) and **`7m 11.8s`** (`4,241` gens, `1.55B` births); median validation **`118 / 128`** across all 10 seeds (`8/10` runs ≥ `107/128`; peak **`7,465` gens** / **`2.88B` births** in 10m, best `511,999,999 / 512,000,000`).
+  - **`Eq90` (Fermi's Golden Rule):** **`3 / 10 VERIFIED`** (`128/128` at 0.1% tol) in **`4m 43.0s`** (`3,542` gens, `1.25B` births, score `511,999,999 / 512,000,000`), **`6m 36.9s`** (`4,492` gens, `1.69B` births), and **`6m 38.7s`** (`4,648` gens, `1.68B` births); median validation **`111 / 128`** (`8/10` runs ≥ `105/128`; peak **`7,034` gens** / **`3.03B` births** in 10m).
 
 ## Head-to-Head Benchmark (NVIDIA RTX 3080 `sm_86` + 24-Thread CPU)
 
-Exact solo benchmark on **Feynman Eq1 (`exp(-Theta^2 / 2) / sqrt(2*pi)`)**, `RunFeynman=1 StopAfterBirths=2000000`: **5,000,000 initial organisms × 512 experiments = 2.56 billion VM evaluations** (10,000,838 total organisms created).
+Exact solo benchmark on **BEAGLE v4** (full Noblis length-100 initial organism distribution — **5,000,000 deep organisms**, `243.3M` commands × 512 experiments = **2.56 billion VM evaluations per generation**) built with the unified Shared-SSA → LLVM 22 bitcode Glorious compiler (`GLORIOUS_LTO=full GLORIOUS_OPT=3 GLORIOUS_CPU=native`, `.text = 606 KB`):
 
-| Metric | C# (.NET 10) + ILGPU | Pure Glorious (ThinLTO + Native PTX) | Pure Glorious (Direct x86-64 + PTX, Zero LLVM) | Speedup (ThinLTO vs C#) |
+| Metric | C# (.NET 10) + ILGPU | Pure Glorious v4 (Full-LTO + Native PTX) | Pure Glorious v4 (Direct x86-64 + PTX, Zero LLVM) | Speedup (Glorious vs C#) |
 |---|---:|---:|---:|---:|
-| **Cold Build Time** | `5.00 s` (`dotnet build -c Release`) | **`0.88 s`** (`--no-cache`) | **`0.45 s`** (`--no-cache`) | **5.70× faster** (`11.2×` x86) |
-| **Init 5,000,000 Organisms** | `33.36 s` | **`12.39 s`** | — | **2.69× faster** |
-| **Gen 1 GPU Scoring (2.56B VM runs)** | `4.01 s` | **`1.15 s`** (`1,154 ms`) | — | **3.48× faster** |
-| **Gen 1 CPU Pareto + Reproduction** | `2.04 s` | **`0.40 s`** (`399 ms`) | — | **5.11× faster** |
-| **Gen 1 Total** | `6.04 s` | **`1.55 s`** (`1,553 ms`) | — | **3.89× faster** |
-| **Total Wall-Clock (`real`)** | `40.99 s` | **`14.57 s`** (`14,004 ms` internal) | — | **2.81× faster** |
-| **Discovered Formula** | `sqrt(exp(-(Theta^2))) * 0.398942` | `(\sqrt{e^{(-(Theta^2))}} \cdot 0.398942)` (len 5) | exact | Exact match |
-| **128-pt Validation (0.1% tol)** | `128 / 128` | **`128 / 128`** | **`128 / 128`** | 100% pass |
+| **Cold Build Time (`--no-cache`)** | `5.00 s` (`dotnet build -c Release`) | **`4.18 s`** Full-LTO (`2.74 s` ThinLTO / `2.41 s` `-O2`) | **`0.41 s`** (`.text = 1,101 KB`) | **12.3× faster** (x86) / **1.82×** (ThinLTO) |
+| **Init 5,000,000 Deep Organisms** *(len 1–100 + const-folding)* | `33.36 s` | **`31.11 s`** (`243.3M` cmds folded at birth) | — | **1.07× faster** |
+| **Gen 1 GPU Scoring (2.56B VM runs)** | `4.01 s` | **`0.89–0.90 s`** (`893 ms` Eq44 / `897 ms` Eq1) | — | **4.47–4.49× faster** |
+| **Gen 1 CPU Pareto + 5M Repro (`Eq44`, `9.88M` births)** | `2.04 s` | **`0.97 s`** (`968 ms`; `4 ms` on `Eq1` Gen-1 early-stop) | — | **2.11× faster** |
+| **Gen 1 Total (GPU + full 5M Pareto + 5M Repro)** | `6.04 s` | **`1.86 s`** (`1,861 ms`; **`0.90 s`** on `Eq1` early-stop) | — | **3.25× faster** (**`6.70×`** on `Eq1`) |
+| **Total Wall-Clock (`Eq1`, `128/128 VERIFIED` Gen 1)** | `40.99 s` | **`32.46 s`** (`32,146 ms` internal) | — | **1.26× faster** |
+| **128-pt Validation (0.1% tol, `--test` & `Eq1`)** | `128 / 128` | **`128 / 128`** | **`128 / 128`** | 100% pass |
+
+> **Note on v4 vs earlier v2 timings:** BEAGLE v4 matches Noblis's full length-100 initial organism distribution (`243.3M` commands across 5M organisms + birth-time O(L) constant folding + all 100 AI Feynman equations in [feynman100.glorious](problems/feynman100/feynman100.glorious)), making 5M initialization and full 5M reproduction heavier than earlier short-script prototypes while cutting 2.56B-run GPU scoring down to **`0.89–0.90 s` (`4.47–4.49×` faster than C# + ILGPU)** and cold zero-LLVM x86-64 + PTX builds to **`0.41 s` (`12.3×` faster than `dotnet build -c Release`)**.
 
 ### Why Glorious Is Faster Than C# + ILGPU
 
@@ -54,19 +55,20 @@ Beyond data layout, the Glorious Stage 2 compiler itself generates tighter host 
 2. **SSA Bitcast Constant Folding & Native PTX Float Literals (`0f` / `0d`):** Bitcasts of integer constants to `f32`/`f64` fold in SSA into `ConstF32`/`ConstF64`, enabling hardware FMA fusion (`fadd`/`fsub` + `fmul` → `fma.rn.f32`) and direct `0fXXXXXXXX` immediates inside `fma`, `add`, `mul`, `setp`, and `selp` (eliminating extra register moves and register pressure).
 3. **Direct GPU Addressing & Cache Hints:** Global index loads fuse 32-bit `ZExt` + shift + pointer add into single-instruction **`mad.wide.u32`**; constant shared/global offsets fold into `[__glo_smem+K]` / `[%rdPtr+K]`; read-only buffers (inferred automatically from `&T`/`Ptr<T>` or `#[readonly(...)]`) emit `.param .u64 .ptr .global` + **`ld.global.nc`**; and `#[inline(never)]` emits `.pragma "noinline";` so the cold `.local` fallback VM never bloats the hot kernel's register count.
 4. **Surgical Fast Math & Full-LTO Native CPU Codegen:** Type-level `std::num::{FastF32, FastF64}` and `.ftz` flush subnormals without touching strict IEEE-754 reductions; on the host CPU, `GLORIOUS_LTO=full GLORIOUS_OPT=3 GLORIOUS_CPU=native` runs monolithic whole-program LLVM LTO (`-flto=full -Wl,--lto-O3 -march=native`) unlocking AVX2, hardware FMA, BMI2, and automatic `&T`/`&mut T` `noalias readonly` vectorization.
+5. **Unified Shared-SSA → LLVM 22 Bitcode, Niche Optimization & Zero-Copy Higher-Order Inlining:** Host code lowers through Glorious's shared SSA optimizer (`stage2::ssa::full` → `stage2::native::ssa_bc`) with Rust-style niche optimization (`Option<&T>`, `Option<NonZero>`, `Option<bool>`, tagged enums), lazy deferred closures, higher-order `when` inlining, and content-hashed `linkonce_odr` statics — shrinking BEAGLE's Full-LTO binary to **`606 KB` `.text`** (`-8.9%` vs direct LLVM emission), running 5M-organism Gen-1 CPU best-scan + HOF + validation in **`4 ms`**, and delivering **`893–897 ms`** 2.56B-run GPU scoring (`0.41 s` cold direct x86-64 + PTX build).
 
 ## Building & Running
 
 From the Glorious compiler repository root:
 
 ```sh
-# Maximum-speed Release build (Full LTO + -O3 + -march=native + native CUDA PTX)
+# Maximum-speed Release build (Full LTO + -O3 + -march=native + native CUDA PTX, ~4.18s cold)
 GLORIOUS_LTO=full GLORIOUS_OPT=3 GLORIOUS_CPU=native glorious2 native /path/to/beagle-glorious/beagle_glorious/beagle.glorious -o beagle-glo
 
-# Fast Release ThinLTO + native CUDA PTX build (~0.88s cold)
+# Fast Release ThinLTO + native CUDA PTX build (~2.74s cold)
 GLORIOUS_LTO=1 glorious2 native /path/to/beagle-glorious/beagle_glorious/beagle.glorious -o beagle-glo
 
-# Or zero-LLVM direct x86-64 + native CUDA PTX build (~0.45s cold)
+# Or zero-LLVM direct x86-64 + native CUDA PTX build (~0.41s cold)
 GLORIOUS_BACKEND=x86 glorious2 native /path/to/beagle-glorious/beagle_glorious/beagle.glorious -o beagle-x86
 
 # Self-test CPU VM + LaTeX renderer
