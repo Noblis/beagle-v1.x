@@ -26,6 +26,17 @@ use problems::{make_problem, sample_experiments};
 use genome::{with_rng};
 use engine::{RunConfig, Notify, on_log, train_beagle, build_full_cmds, validate_best};
 
+fn ascii_lower(s: &str) -> String {
+    let bs = s.as_bytes();
+    let mut out = String::with_capacity(bs.len());
+    for_n(bs.len()) { i =>
+        let c = int(bs[i]);
+        let lo = if(c >= 65 and { c <= 90 }) { c + 32 } else { c };
+        out.push(char(lo) else { '?' })
+    };
+    out
+}
+
 fn parse_usize_clean(s: &str, fallback: usize) -> usize {
     let (bs, mut acc, mut any) = (s.as_bytes(), 0usize, false);
     for_n(bs.len()) { i =>
@@ -110,28 +121,30 @@ fn main() {
         let (mut use_corr, mut test_only, mut quiet, mut no_esc_menu, mut force_tui, mut seed) = (true, false, false, false, false, 1337u64);
         let mut gpus: Vec<i32> = Vec::from_array([0i32]);
         for_range(1, a.len()) { i =>
-            let s = a[i].as_str();
+            let raw = a[i].as_str();
+            let lo_s = ascii_lower(raw);
+            let s = lo_s.as_str();
             if(s == "--test") { test_only = true }
-            else if(s == "Quiet" or { s == "quiet" } or { s == "--quiet" }) { quiet = true }
-            else if(s == "NoEscMenu" or { s == "noescmenu" } or { s == "--no-tui" } or { s == "NoTui" }) { no_esc_menu = true }
-            else if(s == "Tui" or { s == "tui" } or { s == "--tui" }) { force_tui = true }
-            else if(s == "StdFit" or { s == "stdfit" }) { use_corr = false }
-            else if(s == "Quadratic" or { s == "quadratic" }) { problem_id = 101 }
-            else if(s == "Circle" or { s == "circle" }) { problem_id = 102 }
-            else if(s == "Benchmark" or { s == "benchmark" }) { problem_id = 0 }
-            else if(s.starts_with("RunFeynman=")) { problem_id = parse_usize_clean(s.slice(11, s.len()), 1) }
-            else if(s.starts_with("StopAfterBirths=")) { stop_births = parse_usize_clean(s.slice(16, s.len()), 0) }
-            else if(s.starts_with("StopAfterSec=")) { stop_sec = parse_usize_clean(s.slice(13, s.len()), 0) }
-            else if(s.starts_with("StopAfterMin=")) { stop_sec = parse_usize_clean(s.slice(13, s.len()), 0) * 60 }
-            else if(s.starts_with("ResetAfterBirths=")) { reset_births = parse_usize_clean(s.slice(17, s.len()), 600000000) }
-            else if(s.starts_with("LogEverySec=")) { log_every_sec = parse_usize_clean(s.slice(12, s.len()), 0) }
-            else if(s.starts_with("ColonySize=")) { colony_override = parse_usize_clean(s.slice(11, s.len()), 0) }
-            else if(s.starts_with("MaxGen=")) { max_gen = parse_usize_clean(s.slice(7, s.len()), 1000000) }
-            else if(s.starts_with("Gpu=") or { s.starts_with("gpu=") }) { gpus = parse_gpu_list(s.slice(4, s.len())) }
-            else if(s.starts_with("Gpus=") or { s.starts_with("gpus=") }) { gpus = parse_gpu_list(s.slice(5, s.len())) }
-            else if(s.starts_with("--gpu=")) { gpus = parse_gpu_list(s.slice(6, s.len())) }
-            else if(s.starts_with("--gpus=")) { gpus = parse_gpu_list(s.slice(7, s.len())) }
-            else when(s.starts_with("Seed=")) { seed = parse_usize_clean(s.slice(5, s.len()), 1337) as u64 }
+            else if(s == "quiet" or { s == "--quiet" }) { quiet = true }
+            else if(s == "noescmenu" or { s == "--no-tui" } or { s == "notui" }) { no_esc_menu = true }
+            else if(s == "tui" or { s == "--tui" }) { force_tui = true }
+            else if(s == "stdfit") { use_corr = false }
+            else if(s == "quadratic") { problem_id = 101 }
+            else if(s == "circle") { problem_id = 102 }
+            else if(s == "benchmark") { problem_id = 0 }
+            else if(s.starts_with("runfeynman=")) { problem_id = parse_usize_clean(raw.slice(11, raw.len()), 1) }
+            else if(s.starts_with("stopafterbirths=")) { stop_births = parse_usize_clean(raw.slice(16, raw.len()), 0) }
+            else if(s.starts_with("stopaftersec=")) { stop_sec = parse_usize_clean(raw.slice(13, raw.len()), 0) }
+            else if(s.starts_with("stopaftermin=")) { stop_sec = parse_usize_clean(raw.slice(13, raw.len()), 0) * 60 }
+            else if(s.starts_with("resetafterbirths=")) { reset_births = parse_usize_clean(raw.slice(17, raw.len()), 600000000) }
+            else if(s.starts_with("logeverysec=")) { log_every_sec = parse_usize_clean(raw.slice(12, raw.len()), 0) }
+            else if(s.starts_with("colonysize=")) { colony_override = parse_usize_clean(raw.slice(11, raw.len()), 0) }
+            else if(s.starts_with("maxgen=")) { max_gen = parse_usize_clean(raw.slice(7, raw.len()), 1000000) }
+            else if(s.starts_with("gpu=")) { gpus = parse_gpu_list(raw.slice(4, raw.len())) }
+            else if(s.starts_with("gpus=")) { gpus = parse_gpu_list(raw.slice(5, raw.len())) }
+            else if(s.starts_with("--gpu=")) { gpus = parse_gpu_list(raw.slice(6, raw.len())) }
+            else if(s.starts_with("--gpus=")) { gpus = parse_gpu_list(raw.slice(7, raw.len())) }
+            else when(s.starts_with("seed=")) { seed = parse_usize_clean(raw.slice(5, raw.len()), 1337) as u64 }
         };
         when(seed == 0u64) { seed = (monotonic() as u64) };
         when(stop_births == 0 and { stop_sec == 0 } and { max_gen == 1000000 }) { stop_sec = 60 };
@@ -139,7 +152,7 @@ fn main() {
             if(run_self_tests()) { println("BEAGLE_VM_TEST_OK") }
             else { eprintln("BEAGLE_VM_TEST_FAIL"); exit(1i32) }
         } else {
-            let interactive = not(quiet) and { not(no_esc_menu) } and { force_tui or { log_every_sec == 0 } };
+            let interactive = force_tui or { not(quiet) and { not(no_esc_menu) } };
             let spec = make_problem(problem_id, colony_override, use_corr);
             let cfg = RunConfig {
                 stop_after_births: stop_births, stop_after_sec: stop_sec, max_generations: max_gen,
