@@ -9,7 +9,7 @@ use crate::vm::{
     MAX_SCRIPT_LEN, CmdKind, OpProps, op_props,
     OP_END, OP_ADD, OP_CONST, OP_DIV, OP_DUP, OP_DEL, OP_LOAD, OP_MUL, OP_SIGN, OP_SQRT,
     OP_CBRT, OP_SUB, OP_SWAP, OP_PASTE, OP_SQUARE, OP_CUBE, OP_COPY, OP_POW,
-    cmd_only, cmd_idx, cmd_const, cmd_op, cmd_get_idx, cmd_get_const
+    cmd_only, cmd_idx, cmd_const, cmd_op, cmd_get_idx, cmd_get_const, fold_unary_f32, fold_binary_f32
 };
 
 // ---------------------------------------------------------------- Algebraic Randomness Effect
@@ -136,10 +136,29 @@ pub fn colony_push_script(col: &mut Colony, buf: &[u64; 104], len: usize) {
     col.count = col.count + 1
 }
 
-pub fn merge_colonies(mut chunks: Vec<Colony>) -> Colony {
+pub fn free_vec<T>(v: &mut Vec<T>) {
+    when(Vec::capacity(&*v) > 0) {
+        unsafe { mem_free(ptr_mut_address(Vec::as_mut_ptr(&*v))) }
+    };
+    *v = Vec::new()
+}
+
+pub fn free_colony(col: &mut Colony) {
+    free_vec(&mut col.starts);
+    free_vec(&mut col.cmds);
+    free_vec(&mut col.scores);
+    col.count = 0
+}
+
+pub fn merge_colonies_into(out: &mut Colony, mut chunks: Vec<Colony>) {
     let (mut total_orgs, mut total_cmds) = (0usize, 0usize);
     for_n(chunks.len()) { i => total_orgs = total_orgs + chunks[i].count; total_cmds = total_cmds + chunks[i].cmds.len() };
-    let mut out = new_colony_cap(total_orgs, total_cmds);
+    Vec::clear(&mut out.starts);
+    Vec::clear(&mut out.cmds);
+    Vec::reserve(&mut out.starts, total_orgs + 1);
+    Vec::reserve(&mut out.cmds, total_cmds);
+    Vec::push(&mut out.starts, 0i32);
+    out.count = 0;
     let mut cmd_off = 0i32;
     for_n(chunks.len()) { i =>
         let c = &chunks[i];
@@ -150,8 +169,15 @@ pub fn merge_colonies(mut chunks: Vec<Colony>) -> Colony {
             unsafe { vec_append_raw(&mut out.cmds, ptr_mut_address(Vec::as_mut_ptr(&c.cmds)), c.cmds.len()) }
         };
         cmd_off = cmd_off + (c.cmds.len() as i32);
-        out.count = out.count + n
+        out.count = out.count + n;
+        free_colony(&mut chunks[i])
     };
+    free_vec(&mut chunks)
+}
+
+pub fn merge_colonies(chunks: Vec<Colony>) -> Colony {
+    let mut out = empty_colony();
+    merge_colonies_into(&mut out, chunks);
     out
 }
 
@@ -304,8 +330,24 @@ pub fn remove_redundant(buf: &mut [u64; 104], len: &mut usize) {
             back = 2; jump_to = if(ca > 0) { ca - 1 } else { 0 }
         } else if(o1 == OP_DUP and { o2 == OP_SWAP }) {
             buf_remove(buf, len, addr + 1); back = 1
-        } else when(o1 == OP_DUP and { o2 == OP_MUL }) {
+        } else if(o1 == OP_DUP and { o2 == OP_MUL }) {
             buf_remove(buf, len, addr); buf[addr] = cmd_only(OP_SQUARE); back = 1
+        } else if(o1 == OP_CONST and { o2 == OP_CONST } and { addr + 2 < *len }) {
+            let o3 = cmd_op(buf[addr + 2]);
+            let (ok_b, rb) = fold_binary_f32(o3, cmd_get_const(c1), cmd_get_const(c2));
+            when(ok_b) {
+                buf[addr] = cmd_const(rb);
+                buf_remove(buf, len, addr + 1);
+                buf_remove(buf, len, addr + 1);
+                back = 1
+            }
+        } else when(o1 == OP_CONST) {
+            let (ok_u, ru) = fold_unary_f32(o2, cmd_get_const(c1));
+            when(ok_u) {
+                buf[addr] = cmd_const(ru);
+                buf_remove(buf, len, addr + 1);
+                back = 1
+            }
         };
         if(back == 1) { addr = if(addr > 0) { addr - 1 } else { 0 } }
         else if(back == 2) { addr = jump_to }

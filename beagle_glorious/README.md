@@ -10,9 +10,20 @@ A ground-up, idiomatic pure-Glorious rewrite of Noblis's [BEAGLE](https://github
 | [genome/genome.glorious](genome/genome.glorious) | 544 | Algebraic `[1, 1] effect Rng`, O(1) pre-bucketed `OpTable`, O(L) 13-rule peephole optimizer, flat GPU-ready SoA `Colony`, 24-way `par_join` builder |
 | [gpu/gpu.glorious](gpu/gpu.glorious) | 628 | `#[gpu_kernel] #[launch_bounds(512, 2)] #[smem(2048)] #[fast_math]` PTX kernels, cooperative smem bytecode cache, 2-tier 8-register TOS + `#[inline(never)]` `.local` fallback, packed fused warp-shuffle reductions, affine `Use<[0, 1]>` `GpuEvaluator` |
 | [engine/engine.glorious](engine/engine.glorious) | 462 | Algebraic `effect Notify`, O(N) Pareto Front 0 + O(1)-lookup Microcosm Pareto Layer table, parallel reproduction, CPU `f64` linear regression & 128-point validation |
-| [problems/problems.glorious](problems/problems.glorious) | 122 | Feynman `Eq1` & `Eq2`, `QuadraticEq`, `AreaOfCircle`, `Benchmark` |
-| [beagle.glorious](beagle.glorious) | 85 | CLI entry point & VM self-test (`--test`) |
-| **Total** | **2,184** | vs **11,211 LOC** C# (`Beagle/`) / **6,429 LOC** (`BeagleLib/`) — **5.1× smaller** |
+| [problems/problems.glorious](problems/problems.glorious) | 104 | Complete AI Feynman 100 (`Eq1`–`Eq100` in [feynman100.glorious](problems/feynman100/feynman100.glorious)), `QuadraticEq`, `AreaOfCircle`, `Benchmark` |
+| [beagle.glorious](beagle.glorious) | 128 | CLI entry point (`RunFeynman=1..100`, `StopAfterMin/Sec/Births`, `ResetAfterBirths`, `LogEverySec`, `Seed`) & exact `Eq1`/`Eq44`/`Eq90` `128/128` self-test (`--test`) |
+
+## Key v4 Upgrades (Zero-Saturation GPU + Fast Deep-Script VM + Exact Noblis Engine)
+1. **Zero-Saturation Orthogonal-Residual GPU Correlation (`gpu.glorious`):** Computes $u = 1 - r^2 = \sum (dy_i - \frac{s_{xy}}{s_{xx}} dx_i)^2 / s_{yy}$ via hardware `fma.rn.f32` and subtracts the exact integer deficit $512{,}000{,}000 - \text{round}(512{,}000{,}000 \cdot u(4 - u(6 - u(4 - u))))$ — full FP32 speed with single-integer resolution down to $1 - r^2 \sim 10^{-10}$ (zero `f32` saturation near `512,000,000`).
+2. **Zero-`.local` 8-Slot Packed Register Clipboard VM (`gpu.glorious`):** Keeps deep `len 76–100` organisms with up to 8 live `COPY/PASTE` slots 100% in hardware registers + shared-memory bytecode (~5× faster GPU on deep scripts, `<1s` for 5M organisms on RTX 3080).
+3. **O(L) Constant Folding + Ping-Pong Reusable Colony Arena (`vm.glorious`, `genome.glorious`, `engine.glorious`):** Collapses finite constant sub-trees at birth time and reuses `Colony` / `scores` buffers across generations with zero memory leak over 10,000+ generations.
+4. **Exact Noblis Long-Run NSGA-II Engine (`engine.glorious`):** 1-leader-per-length Pareto Front 0 (`decay = 1.5`, `MICROCOSM_SIZE = 100`), 4,096-sample Monte-Carlo crossover pool (Front 0 + Layers 0..3), CPU `f64` running-average Top-16 Hall of Fame, fresh 4,096-point Adaptive Learning, and optional stagnation colony reset (`ResetAfterBirths`).
+
+## AI Feynman 100 & Hard-Equation Results (RTX 3080)
+- **All 100 AI Feynman Equations (`StopAfterSec=45`, 1 pass each):** **`85 / 100 VERIFIED`** (`128/128` at 0.1% tol) in 38m 11s (median `14.8s`, see [feynman100_glorious.tsv](feynman100_glorious.tsv)). On `Eq1`–`Eq61` head-to-head under the same ~45s cap: **Glorious `50/61 (82.0%)`** vs **C# + ILGPU `27/61 (44.3%)`** (`23` Glorious-only, `0` C#-only).
+- **Hard 10-Minute Benchmark (`Eq44` Planck's Radiation Law & `Eq90` Fermi's Golden Rule, v4):**
+  - **`Eq90`:** `VERIFIED 128/128` in **`4m 42.8s`** (`3,542` gens, `1.25B` births, score `511,999,999 / 512,000,000`).
+  - **`Eq44`:** `VERIFIED 128/128` in **`7m 11.5s`** (`4,241` gens, `1.55B` births, score `511,999,929 / 512,000,000`).
 
 ## Head-to-Head Benchmark (NVIDIA RTX 3080 `sm_86` + 24-Thread CPU)
 

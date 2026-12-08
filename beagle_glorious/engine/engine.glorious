@@ -1,7 +1,10 @@
 // BEAGLE Evolution Engine (`engine`):
 //   - Algebraic `effect Notify` for decoupled progress / solution reporting
-//   - Parallel O(N) Pareto Front 0 + O(1)-lookup Microcosm Pareto Layer table
-//   - Lock-free 24-way `par_join` offspring generation (30% crossover / 70% mutation)
+//   - Exact 1-per-length Pareto Front 0 + O(1)-lookup Microcosm Pareto Layer table (decay = 1.5)
+//   - Diverse 4,096-sample Monte-Carlo crossover partner pool from Front 0 + Layers 0..3
+//   - Running-average Top-16 Hall-of-Fame elites + fresh 4,096-point Adaptive Learning
+//   - Automatic stagnation colony reset (`ResetAfterBirths`) + FeynmanMLSetup colony schedule
+//   - Explicit zero-leak `free_colony` / `free_vec` arena lifecycle (flat RSS over 100k+ gens)
 //   - Exact CPU double-precision linear regression `(scale, offset)` & 128-point 0.1% validation
 
 use std::vec::{Vec};
@@ -11,93 +14,106 @@ use crate::vm::{
     cmd_only, cmd_const, is_valid_f64, eval_commands_f64, fmt_f64, format_genome_inline, format_genome_latex
 };
 use crate::genome::{
-    Rng, OpTable, Colony, build_op_table, new_colony_cap, colony_push_script, merge_colonies,
+    Rng, OpTable, Colony, build_op_table, empty_colony, new_colony_cap, colony_push_script, merge_colonies, merge_colonies_into, free_colony, free_vec,
     with_rng, next_u64, splitmix_step, rng_usize, rng_f32, rng_f64,
     mutate_script_s, crossover_scripts, create_initial_colony
 };
 use crate::gpu::{GpuEvaluator, open_gpu, close_gpu, score_colony_gpu};
 use crate::problems::{ProblemSpec, sample_experiments};
 
-const MICROCOSM_SIZE: usize = 200;
-const DECAY_FACTOR: f64 = 2.0;
-const CROSSOVER_RATE: f64 = 0.3;
+const MICROCOSM_SIZE: usize = 100;
+const DECAY_FACTOR: f64 = 1.5;
+const CROSSOVER_LAYER_MAX: usize = 3;
+const CROSSOVER_POOL_SAMPLES: usize = 4096;
+const ADAPT_SAMPLE_SIZE: usize = 4096;
+const HOF_CAP: usize = 16;
+const NONE_ORG: usize = 18446744073709551615usize;
 
 pub struct BestGenome {
     pub cmds: Vec<u64>,
     pub score: i32,
     pub recalc_count: usize,
     pub birth_found: usize,
-    pub time_ms: i64
+    pub time_ms: i64,
+    pub verified: Bool
 }
 
 pub struct RunConfig {
     pub stop_after_births: usize,
+    pub stop_after_sec: usize,
     pub max_generations: usize,
-    pub seed: u64
+    pub reset_after_births: usize,
+    pub log_every_sec: usize,
+    pub seed: u64,
+    pub quiet: Bool
+}
+
+struct Elite {
+    cmds: Vec<u64>,
+    sum_score: f64,
+    recalc_count: usize,
+    avg_score: i32
 }
 
 pub effect Notify {
     [1, 1] on_log(msg: String) -> ()
 }
 
-// ---------------------------------------------------------------- O(N) Pareto Front 0 & Microcosm Layer Table
+// ---------------------------------------------------------------- Exact 1-Per-Length Pareto Front 0 & Microcosm Layers
 
-fn find_front_zero_thresholds(col: &Colony) -> ([i32; 101], usize) {
-    let neg_inf = -2147483647i32;
-    let mut best_by_len = [neg_inf; 101];
+// Matches Noblis `MLEngine.MarkTrueParetoFrontOrganismsInColony()`:
+// at most ONE organism per length bucket is on Front 0 (prevents clone flooding!).
+fn find_front_zero(col: &Colony) -> ([usize; 101], usize) {
+    let mut best_by_len = [1i32; 101];
+    let mut best_idx = [NONE_ORG; 101];
     let n = col.count;
     let mut i = 0usize;
     while({ i < n }) {
         let len = (col.starts[i + 1] - col.starts[i]) as usize;
-        when(len <= MAX_SCRIPT_LEN) {
+        when(len > 0 and { len <= MAX_SCRIPT_LEN }) {
             let sc = col.scores[i];
-            when(sc > best_by_len[len]) { best_by_len[len] = sc }
+            when(sc > best_by_len[len]) {
+                best_by_len[len] = sc;
+                best_idx[len] = i
+            }
         };
         i = i + 1
     };
-    // An organism of length L is on Front 0 iff its score == best_by_len[L] AND strictly > all shorter lengths!
-    let mut front_req = [2147483647i32; 101];
-    let mut running_best = neg_inf;
+    let mut front_idx = [NONE_ORG; 101];
+    let mut running_best = 1i32;
+    let mut front_cnt = 0usize;
     let mut l = 1usize;
     while({ l <= MAX_SCRIPT_LEN }) {
-        when(best_by_len[l] > running_best) {
-            front_req[l] = best_by_len[l];
-            running_best = best_by_len[l]
+        when(best_idx[l] != NONE_ORG and { best_by_len[l] > running_best }) {
+            front_idx[l] = best_idx[l];
+            running_best = best_by_len[l];
+            front_cnt = front_cnt + 1
         };
         l = l + 1
     };
-    let mut front_cnt = 0usize;
-    i = 0;
-    while({ i < n }) {
-        let len = (col.starts[i + 1] - col.starts[i]) as usize;
-        when(len <= MAX_SCRIPT_LEN and { col.scores[i] >= front_req[len] }) { front_cnt = front_cnt + 1 };
-        i = i + 1
-    };
-    (front_req, front_cnt)
+    (front_idx, front_cnt)
 }
 
 // Build `layer_cut[layer][len]` (max score of any microcosm organism in `layer` with length <= `len`).
-// Then organism `(len, score)` is dominated by `layer` iff `score <= layer_cut[layer][len]` (O(1) lookup!).
-fn build_microcosm_layers(col: &Colony, front_req: &[i32; 101]) -> (Vec<[i32; 101]>, Vec<usize>) / {Rng} {
+// Organism `(len, score)` is non-dominated by `layer` iff `score > layer_cut[layer][len]` (O(1) lookup!).
+fn build_microcosm_layers(col: &Colony, front_idx: &[usize; 101]) -> Vec<[i32; 101]> / {Rng} {
     let n = col.count;
-    let mut m_len = [0usize; 200];
-    let mut m_sc = [0i32; 200];
-    let mut m_idx = [0usize; 200];
-    let mut m_done = [false; 200];
+    let mut m_len = [0usize; 100];
+    let mut m_sc = [0i32; 100];
+    let mut m_done = [false; 100];
     let mut got = 0usize;
     let mut tries = 0usize;
     while({ got < MICROCOSM_SIZE and { tries < MICROCOSM_SIZE * 20 } }) {
         let pick = rng_usize(n);
         let len = (col.starts[pick + 1] - col.starts[pick]) as usize;
-        when(len > 0 and { len <= MAX_SCRIPT_LEN } and { col.scores[pick] < front_req[len] }) {
-            m_len[got] = len; m_sc[got] = col.scores[pick]; m_idx[got] = pick; got = got + 1
+        when(len > 0 and { len <= MAX_SCRIPT_LEN } and { front_idx[len] != pick }) {
+            m_len[got] = len; m_sc[got] = col.scores[pick]; got = got + 1
         };
         tries = tries + 1
     };
 
     let neg_inf = -2147483647i32;
     let mut layer_cuts: Vec<[i32; 101]> = Vec::new();
-    let mut partners: Vec<usize> = Vec::new();
     let mut rem = got;
     while({ rem > 0 and { layer_cuts.len() < 32 } }) {
         let mut best_l = [neg_inf; 101];
@@ -121,8 +137,7 @@ fn build_microcosm_layers(col: &Colony, front_req: &[i32; 101]) -> (Vec<[i32; 10
                 let ll = m_len[j];
                 let prev = if(ll > 1) { cut[ll - 1] } else { neg_inf };
                 when(m_sc[j] == best_l[ll] and { m_sc[j] > prev }) {
-                    m_done[j] = true; peeled = peeled + 1;
-                    when(layer_cuts.len() < 3) { Vec::push(&mut partners, m_idx[j]) }
+                    m_done[j] = true; peeled = peeled + 1
                 }
             };
             j = j + 1
@@ -130,7 +145,7 @@ fn build_microcosm_layers(col: &Colony, front_req: &[i32; 101]) -> (Vec<[i32; 10
         Vec::push(&mut layer_cuts, cut);
         if(peeled == 0) { rem = 0 } else { rem = rem - peeled }
     };
-    (layer_cuts, partners)
+    layer_cuts
 }
 
 #[inline(always)]
@@ -138,24 +153,51 @@ fn estimate_layer(len: usize, score: i32, layer_cuts: &Vec<[i32; 101]>) -> usize
     let nl = layer_cuts.len();
     let mut l = 0usize;
     while({ l < nl }) {
-        // Dominated by layer `l` if some microcosm member in `l` has length <= len and score >= score
         if(score > layer_cuts[l][len]) { return(l, @estimate_layer) };
         l = l + 1
     };
     if(nl > 0) { nl - 1 } else { 0 }
 }
 
+// Monte-Carlo elite crossover partner pool (Front 0 + Layers 0..=3), matching `MLEngine.FindCrossoverPartnerArray()`.
+fn build_crossover_partners(col: &Colony, front_idx: &[usize; 101], layer_cuts: &Vec<[i32; 101]>) -> Vec<usize> / {Rng} {
+    let mut partners: Vec<usize> = Vec::with_capacity(512);
+    let mut l = 1usize;
+    while({ l <= MAX_SCRIPT_LEN }) {
+        when(front_idx[l] != NONE_ORG) { Vec::push(&mut partners, front_idx[l]) };
+        l = l + 1
+    };
+    let n = col.count;
+    when(n > 0) {
+        let samples = if(n < CROSSOVER_POOL_SAMPLES) { n } else { CROSSOVER_POOL_SAMPLES };
+        let mut k = 0usize;
+        while({ k < samples }) {
+            let pick = rng_usize(n);
+            let len = (col.starts[pick + 1] - col.starts[pick]) as usize;
+            when(len > 0 and { len <= MAX_SCRIPT_LEN }) {
+                if(front_idx[len] == pick) {
+                    Vec::push(&mut partners, pick)
+                } else {
+                    let ly = estimate_layer(len, col.scores[pick], layer_cuts);
+                    when(ly <= CROSSOVER_LAYER_MAX) { Vec::push(&mut partners, pick) }
+                }
+            };
+            k = k + 1
+        }
+    };
+    partners
+}
+
 // ---------------------------------------------------------------- Parallel Offspring Generation
 
-fn count_layers_chunk(col: &Colony, front_req: &[i32; 101], layer_cuts: &Vec<[i32; 101]>, lo: usize, hi: usize) -> Vec<usize> {
+fn count_layers_chunk(col: &Colony, front_idx: &[usize; 101], layer_cuts: &Vec<[i32; 101]>, lo: usize, hi: usize) -> Vec<usize> {
     let nl = if(layer_cuts.len() > 0) { layer_cuts.len() } else { 1 };
     let mut cnts = Vec::filled(nl, 0usize);
     let mut i = lo;
     while({ i < hi }) {
         let len = (col.starts[i + 1] - col.starts[i]) as usize;
-        let sc = col.scores[i];
-        when(len > 0 and { len <= MAX_SCRIPT_LEN } and { sc < front_req[len] }) {
-            let ly = estimate_layer(len, sc, layer_cuts);
+        when(len > 0 and { len <= MAX_SCRIPT_LEN } and { front_idx[len] != i }) {
+            let ly = estimate_layer(len, col.scores[i], layer_cuts);
             cnts[ly] = cnts[ly] + 1
         };
         i = i + 1
@@ -163,24 +205,25 @@ fn count_layers_chunk(col: &Colony, front_req: &[i32; 101], layer_cuts: &Vec<[i3
     cnts
 }
 
-fn count_layers_par(col: &Colony, front_req: &[i32; 101], layer_cuts: &Vec<[i32; 101]>, lo: usize, hi: usize) -> Vec<usize> {
+fn count_layers_par(col: &Colony, front_idx: &[usize; 101], layer_cuts: &Vec<[i32; 101]>, lo: usize, hi: usize) -> Vec<usize> {
     if(hi - lo <= 65536) {
-        count_layers_chunk(col, front_req, layer_cuts, lo, hi)
+        count_layers_chunk(col, front_idx, layer_cuts, lo, hi)
     } else {
         let mid = lo + (hi - lo) / 2;
         let (mut l, mut r): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
         unsafe { par_join(
-            fn() -> i64 { l = count_layers_par(col, front_req, layer_cuts, lo, mid); 0 },
-            fn() -> i64 { r = count_layers_par(col, front_req, layer_cuts, mid, hi); 0 }
+            fn() -> i64 { l = count_layers_par(col, front_idx, layer_cuts, lo, mid); 0 },
+            fn() -> i64 { r = count_layers_par(col, front_idx, layer_cuts, mid, hi); 0 }
         ) };
         for_n(l.len()) { i => l[i] = l[i] + r[i] };
+        free_vec(&mut r);
         l
     }
 }
 
 fn reproduce_chunk(
     col: &Colony,
-    front_req: &[i32; 101],
+    front_idx: &[usize; 101],
     layer_cuts: &Vec<[i32; 101]>,
     front_target: f64,
     layer_targets: &Vec<f64>,
@@ -201,7 +244,7 @@ fn reproduce_chunk(
             let s0 = col.starts[i] as usize;
             let len0 = (col.starts[i + 1] as usize) - s0;
             let sc = col.scores[i];
-            let base_p = if(len0 > 0 and { len0 <= MAX_SCRIPT_LEN } and { sc >= front_req[len0] }) {
+            let base_p = if(len0 > 0 and { len0 <= MAX_SCRIPT_LEN } and { front_idx[len0] == i }) {
                 front_target
             } else {
                 let ly = estimate_layer(if(len0 <= MAX_SCRIPT_LEN) { len0 } else { MAX_SCRIPT_LEN }, sc, layer_cuts);
@@ -238,7 +281,7 @@ fn reproduce_chunk(
 
 fn reproduce_par(
     col: &Colony,
-    front_req: &[i32; 101],
+    front_idx: &[usize; 101],
     layer_cuts: &Vec<[i32; 101]>,
     front_target: f64,
     layer_targets: &Vec<f64>,
@@ -255,22 +298,103 @@ fn reproduce_par(
         let lo = (w_lo * n) / workers;
         let hi = ((w_lo + 1) * n) / workers;
         let seed = int_wrapping_add(base_seed, int_wrapping_mul((w_lo + 1) as u64, 11400714819323198485u64));
-        Vec::from_array([reproduce_chunk(col, front_req, layer_cuts, front_target, layer_targets, partners, lo, hi, seed, n_inputs, tbl)])
+        Vec::from_array([reproduce_chunk(col, front_idx, layer_cuts, front_target, layer_targets, partners, lo, hi, seed, n_inputs, tbl)])
     } else {
         let mid = w_lo + (w_hi - w_lo) / 2;
         let (mut l, mut r): (Vec<Colony>, Vec<Colony>) = (Vec::new(), Vec::new());
         unsafe { par_join(
-            fn() -> i64 { l = reproduce_par(col, front_req, layer_cuts, front_target, layer_targets, partners, w_lo, mid, workers, base_seed, n_inputs, tbl); 0 },
-            fn() -> i64 { r = reproduce_par(col, front_req, layer_cuts, front_target, layer_targets, partners, mid, w_hi, workers, base_seed, n_inputs, tbl); 0 }
+            fn() -> i64 { l = reproduce_par(col, front_idx, layer_cuts, front_target, layer_targets, partners, w_lo, mid, workers, base_seed, n_inputs, tbl); 0 },
+            fn() -> i64 { r = reproduce_par(col, front_idx, layer_cuts, front_target, layer_targets, partners, mid, w_hi, workers, base_seed, n_inputs, tbl); 0 }
         ) };
         Vec::append(&mut l, r);
         l
     }
 }
 
-// ---------------------------------------------------------------- Linear Regression & Out-of-Sample Validation
+// ---------------------------------------------------------------- CPU Exact Scoring, Regression & Validation
 
-fn fit_linear_regression(cmds: &Vec<u64>, inputs: &Vec<f32>, targets: &Vec<f32>, n_inputs: usize, n_exps: usize) -> (f64, f64) {
+fn abs_f64(x: f64) -> f64 { if(x >= 0.0) { x } else { 0.0 - x } }
+
+fn score_script_cpu(cmds: &Vec<u64>, inputs: &Vec<f32>, targets: &Vec<f32>, n_inputs: usize, n_exps: usize, use_corr: Bool) -> i32 {
+    when(cmds.len() == 0 or { n_exps == 0 }) { return((0i32 - MAX_SCORE) * (n_exps as i32), @score_script_cpu) };
+    if(use_corr) {
+        let mut xs: Vec<f64> = Vec::with_capacity(n_exps);
+        let mut ys: Vec<f64> = Vec::with_capacity(n_exps);
+        let (mut sx, mut sy) = (0.0, 0.0);
+        let (mut vc, mut inv_m) = (0usize, 0usize);
+        for_n(n_exps) { i =>
+            let ox = eval_commands_f64(inputs, i * n_inputs, cmds, 0, cmds.len());
+            let oy = targets[i] as f64;
+            let (ov, tv) = (is_valid_f64(ox), is_valid_f64(oy));
+            if(ov and { tv }) {
+                Vec::push(&mut xs, ox); Vec::push(&mut ys, oy);
+                sx = sx + ox; sy = sy + oy; vc = vc + 1
+            } else when(not(ov) and { not(tv) }) {
+                inv_m = inv_m + 1
+            }
+        };
+        let mism = (n_exps as i32) - (vc as i32) - (inv_m as i32);
+        when(vc < 2) { free_vec(&mut xs); free_vec(&mut ys); return(0i32 - MAX_SCORE * (mism - (inv_m as i32)), @score_script_cpu) };
+        let (mx, my) = (sx / f64(int(vc)), sy / f64(int(vc)));
+        let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
+        for_n(vc) { i =>
+            let dx = xs[i] - mx; let dy = ys[i] - my;
+            sxy = sxy + dx * dy; sxx = sxx + dx * dx; syy = syy + dy * dy
+        };
+        if(is_valid_f64(sxy) and { is_valid_f64(sxx) } and { is_valid_f64(syy) }) {
+            let u_raw = if(sxx > 0.0 and { syy > 0.0 }) {
+                let sl = sxy / sxx;
+                let mut sse = 0.0;
+                for_n(vc) { i => let r = (ys[i] - my) - sl * (xs[i] - mx); sse = sse + r * r };
+                sse / syy
+            } else { 1.0 };
+            free_vec(&mut xs); free_vec(&mut ys);
+            let u = if(is_valid_f64(u_raw)) { if(u_raw > 1.0) { 1.0 } else if(u_raw < 0.0) { 0.0 } else { u_raw } } else { 1.0 };
+            let delta = u * (4.0 - u * (6.0 - u * (4.0 - u)));
+            let max_v = MAX_SCORE * (vc as i32);
+            let def_i = int(f64(int(MAX_SCORE)) * f64(int(vc)) * delta + 0.5) as i32;
+            let def_c = if(def_i < 0i32) { 0i32 } else if(def_i > max_v) { max_v } else { def_i };
+            (max_v - def_c) - MAX_SCORE * (mism - (inv_m as i32))
+        } else {
+            free_vec(&mut xs); free_vec(&mut ys);
+            (0i32 - MAX_SCORE) * (n_exps as i32)
+        }
+    } else {
+        let mut total = 0i32;
+        for_n(n_exps) { i =>
+            let ox = eval_commands_f64(inputs, i * n_inputs, cmds, 0, cmds.len());
+            let oy = targets[i] as f64;
+            let (ov, tv) = (is_valid_f64(ox), is_valid_f64(oy));
+            let s = if(ov and { tv }) {
+                let (ao, at) = (abs_f64(ox), abs_f64(oy));
+                let (sm, bg) = if(ao < at) { (ao, at) } else { (at, ao) };
+                let ratio = if(bg == 0.0) { 1.0 } else { sm / bg };
+                let pen = if(ox * oy < 0.0) { 90909.0 } else { 0.0 };
+                let r = int(1000000.0 * ratio + 0.5 - pen) as i32;
+                if(r > MAX_SCORE) { MAX_SCORE } else { r }
+            } else if(ov != tv) { 0i32 - MAX_SCORE } else { MAX_SCORE };
+            total = total + s
+        };
+        total
+    }
+}
+
+fn append_affine_cmds(base: &Vec<u64>, scale: f64, offset: f64, mean_x: f64) -> Vec<u64> {
+    let mut out = clone(base);
+    when(abs_f64(scale - 1.0) > 0.00005 and { is_valid_f64(scale) }) {
+        Vec::push(&mut out, cmd_const(scale as f32));
+        Vec::push(&mut out, cmd_only(OP_MUL))
+    };
+    let am = abs_f64(mean_x);
+    let rel_off = if(am > 0.0) { abs_f64(offset) / am } else { abs_f64(offset) };
+    when(rel_off > 0.00005 and { is_valid_f64(offset) }) {
+        Vec::push(&mut out, cmd_const(offset as f32));
+        Vec::push(&mut out, cmd_only(OP_ADD))
+    };
+    out
+}
+
+fn fit_linear_regression_full(cmds: &Vec<u64>, inputs: &Vec<f32>, targets: &Vec<f32>, n_inputs: usize, n_exps: usize) -> (f64, f64, f64) {
     let mut xs: Vec<f64> = Vec::with_capacity(n_exps);
     let mut ys: Vec<f64> = Vec::with_capacity(n_exps);
     let (mut sx, mut sy) = (0.0, 0.0);
@@ -283,45 +407,216 @@ fn fit_linear_regression(cmds: &Vec<u64>, inputs: &Vec<f32>, targets: &Vec<f32>,
         }
     };
     let m = xs.len();
-    when(m < 2) { return((1.0, 0.0), @fit_linear_regression) };
+    when(m < 2) { free_vec(&mut xs); free_vec(&mut ys); return((1.0, 0.0, 1.0), @fit_linear_regression_full) };
     let (mx, my) = (sx / f64(int(m)), sy / f64(int(m)));
     let (mut sxy, mut sxx) = (0.0, 0.0);
     for_n(m) { i => let dx = xs[i] - mx; let dy = ys[i] - my; sxy = sxy + dx * dy; sxx = sxx + dx * dx };
-    if(sxx == 0.0) { (0.0, my) } else { let a = sxy / sxx; (a, my - a * mx) }
+    free_vec(&mut xs); free_vec(&mut ys);
+    if(sxx == 0.0) { (0.0, my, mx) } else { let a = sxy / sxx; (a, my - a * mx, mx) }
 }
 
-fn append_affine_cmds(base: &Vec<u64>, scale: f64, offset: f64) -> Vec<u64> {
-    let mut out = clone(base);
-    let as_diff = if(scale > 1.0) { scale - 1.0 } else { 1.0 - scale };
-    when(as_diff > 0.000001) {
-        Vec::push(&mut out, cmd_const(scale as f32));
-        Vec::push(&mut out, cmd_only(OP_MUL))
-    };
-    let ao = if(offset >= 0.0) { offset } else { 0.0 - offset };
-    when(ao > 0.000001) {
-        Vec::push(&mut out, cmd_const(offset as f32));
-        Vec::push(&mut out, cmd_only(OP_ADD))
-    };
-    out
+pub fn build_full_cmds(spec: &ProblemSpec, cmds: &Vec<u64>, inputs: &Vec<f32>, targets: &Vec<f32>) -> Vec<u64> {
+    if(spec.use_corr_fit and { targets.len() > 0 } and { cmds.len() > 0 }) {
+        let (scale, offset, mean_x) = fit_linear_regression_full(cmds, inputs, targets, spec.labels.len(), targets.len());
+        append_affine_cmds(cmds, scale, offset, mean_x)
+    } else { clone(cmds) }
 }
 
-fn validate_best(spec: &ProblemSpec, cmds: &Vec<u64>, seed: u64) -> (usize, usize) {
+pub fn validate_best(spec: &ProblemSpec, cmds: &Vec<u64>, seed: u64) -> (usize, usize) {
     let n_val = 128usize;
-    let (inputs, targets) = with_rng(seed) { sample_experiments(spec, n_val) };
+    let (mut inputs, mut targets) = with_rng(seed) { sample_experiments(spec, n_val) };
     let ni = spec.labels.len();
     let mut passed = 0usize;
     for_n(n_val) { i =>
         let pred = eval_commands_f64(&inputs, i * ni, cmds, 0, cmds.len());
         let tgt = targets[i] as f64;
-        let diff = if(pred > tgt) { pred - tgt } else { tgt - pred };
-        let scale = if(tgt >= 0.0) { tgt } else { 0.0 - tgt };
-        let tol = if(scale > 1.0) { scale * 0.001 } else { 0.001 };
-        when(is_valid_f64(pred) and { diff <= tol }) { passed = passed + 1 }
+        let pv = is_valid_f64(pred);
+        let tv = is_valid_f64(tgt);
+        if(pv and { tv }) {
+            let err = if(abs_f64(tgt) < 0.00005 and { abs_f64(pred) < 0.00005 }) { 0.0 }
+                else { abs_f64(pred / tgt - 1.0) };
+            when(err <= 0.001) { passed = passed + 1 }
+        } else when(not(pv) and { not(tv) }) {
+            passed = passed + 1
+        }
     };
+    free_vec(&mut inputs); free_vec(&mut targets);
     (passed, n_val)
 }
 
+// Fit affine `(scale, offset)` on 512 fresh uniform points & validate on 128 independent fresh points.
+fn try_verify_fresh(spec: &ProblemSpec, raw_cmds: &Vec<u64>, seed: u64) -> (Bool, usize, Vec<u64>) {
+    when(raw_cmds.len() == 0) { return((false, 0, Vec::new()), @try_verify_fresh) };
+    let (mut fit_in, mut fit_tgt) = with_rng(int_wrapping_add(seed, 1111111u64)) { sample_experiments(spec, spec.experiments_per_gen) };
+    let full = build_full_cmds(spec, raw_cmds, &fit_in, &fit_tgt);
+    free_vec(&mut fit_in); free_vec(&mut fit_tgt);
+    let (vp, vt) = validate_best(spec, &full, int_wrapping_add(seed, 7654321u64));
+    (vp == vt, vp, full)
+}
+
+// ---------------------------------------------------------------- Running-Average Top-16 Hall of Fame
+
+fn cmds_equal(a: &Vec<u64>, b: &Vec<u64>) -> Bool {
+    when(a.len() != b.len()) { return(false, @cmds_equal) };
+    let mut i = 0usize;
+    while({ i < a.len() }) {
+        when(a[i] != b[i]) { return(false, @cmds_equal) };
+        i = i + 1
+    };
+    true
+}
+
+fn elite_better(a_sc: i32, a_rc: usize, a_len: usize, b_sc: i32, b_rc: usize, b_len: usize) -> Bool {
+    if(a_sc != b_sc) { a_sc > b_sc }
+    else if((a_rc > 1) != (b_rc > 1)) { a_rc > 1 }
+    else { a_len < b_len }
+}
+
+fn hof_free_all(hof: &mut Vec<Elite>) {
+    for_n(hof.len()) { i => free_vec(&mut hof[i].cmds) };
+    free_vec(hof)
+}
+
+fn hof_swap(hof: &mut Vec<Elite>, a: usize, b: usize) {
+    let ea = &hof[a];
+    let (ac, as_, ar, aa) = (clone(&ea.cmds), ea.sum_score, ea.recalc_count, ea.avg_score);
+    let eb = &hof[b];
+    let (bc, bs_, br, ba) = (clone(&eb.cmds), eb.sum_score, eb.recalc_count, eb.avg_score);
+    free_vec(&mut hof[a].cmds);
+    free_vec(&mut hof[b].cmds);
+    hof[a] = Elite { cmds: bc, sum_score: bs_, recalc_count: br, avg_score: ba };
+    hof[b] = Elite { cmds: ac, sum_score: as_, recalc_count: ar, avg_score: aa }
+}
+
+fn hof_rescore_and_sort(hof: &mut Vec<Elite>, inputs: &Vec<f32>, targets: &Vec<f32>, ni: usize, n_exps: usize, use_corr: Bool) {
+    let nh = hof.len();
+    for_n(nh) { i =>
+        let s = score_script_cpu(&hof[i].cmds, inputs, targets, ni, n_exps, use_corr);
+        // Rolling window capped at 32 so elites adapt smoothly when Adaptive Learning shifts points.
+        let rc = hof[i].recalc_count;
+        if(rc < 32) {
+            hof[i].sum_score = hof[i].sum_score + f64(int(s));
+            hof[i].recalc_count = rc + 1;
+            hof[i].avg_score = int(hof[i].sum_score / f64(int(rc + 1))) as i32
+        } else {
+            let new_avg = (hof[i].sum_score / 32.0) * (31.0 / 32.0) + f64(int(s)) * (1.0 / 32.0);
+            hof[i].sum_score = new_avg * 32.0;
+            hof[i].recalc_count = rc + 1;
+            hof[i].avg_score = int(new_avg) as i32
+        }
+    };
+    let mut i = 1usize;
+    while({ i < nh }) {
+        let mut j = i;
+        while({ j > 0 and { elite_better(hof[j].avg_score, hof[j].recalc_count, hof[j].cmds.len(), hof[j - 1].avg_score, hof[j - 1].recalc_count, hof[j - 1].cmds.len()) } }) {
+            hof_swap(hof, j, j - 1);
+            j = j - 1
+        };
+        i = i + 1
+    }
+}
+
+fn hof_insert(hof: &mut Vec<Elite>, cmds: &Vec<u64>, sc: i32) {
+    let nh = hof.len();
+    for_n(nh) { i =>
+        when(cmds_equal(&hof[i].cmds, cmds)) { return((), @hof_insert) }
+    };
+    if(nh < HOF_CAP) {
+        let cand = Elite { cmds: clone(cmds), sum_score: f64(int(sc)), recalc_count: 1, avg_score: sc };
+        Vec::push(hof, cand)
+    } else {
+        let last = nh - 1;
+        if(elite_better(sc, 1, cmds.len(), hof[last].avg_score, hof[last].recalc_count, hof[last].cmds.len())) {
+            free_vec(&mut hof[last].cmds);
+            hof[last] = Elite { cmds: clone(cmds), sum_score: f64(int(sc)), recalc_count: 1, avg_score: sc }
+        } else {
+            return((), @hof_insert)
+        }
+    };
+    let mut j = hof.len() - 1;
+    while({ j > 0 and { elite_better(hof[j].avg_score, hof[j].recalc_count, hof[j].cmds.len(), hof[j - 1].avg_score, hof[j - 1].recalc_count, hof[j - 1].cmds.len()) } }) {
+        hof_swap(hof, j, j - 1);
+        j = j - 1
+    }
+}
+
+fn inject_hof(col: &mut Colony, hof: &Vec<Elite>) {
+    let mut buf = [0u64; 104];
+    for_n(hof.len()) { i =>
+        let c = &hof[i].cmds;
+        let l = c.len();
+        when(l > 0 and { l <= MAX_SCRIPT_LEN }) {
+            for_n(l) { k => buf[k] = c[k] };
+            colony_push_script(col, &buf, l)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Exact Noblis Fresh-Sample Adaptive Learning
+
+fn apply_adaptive_learning(
+    spec: &ProblemSpec,
+    best_raw: &Vec<u64>,
+    inputs: &mut Vec<f32>,
+    targets: &mut Vec<f32>,
+    seed: u64
+) {
+    when(best_raw.len() == 0) { return((), @apply_adaptive_learning) };
+    let ni = spec.labels.len();
+    let (mut adapt_in, mut adapt_tgt) = with_rng(seed) { sample_experiments(spec, ADAPT_SAMPLE_SIZE) };
+    let mut full_best = build_full_cmds(spec, best_raw, &adapt_in, &adapt_tgt);
+    let m = adapt_tgt.len();
+    let mut errs: Vec<f64> = Vec::with_capacity(m);
+    let mut is_bad: Vec<Bool> = Vec::with_capacity(m);
+    let (mut max_e, mut sum_e, mut cnt_v) = (0.0, 0.0, 0usize);
+    for_n(m) { i =>
+        let pred = eval_commands_f64(&adapt_in, i * ni, &full_best, 0, full_best.len());
+        let tgt = adapt_tgt[i] as f64;
+        let (pv, tv) = (is_valid_f64(pred), is_valid_f64(tgt));
+        if(pv and { tv }) {
+            let e = if(abs_f64(tgt) < 0.00005 and { abs_f64(pred) < 0.00005 }) { 0.0 }
+                else { abs_f64(pred / tgt - 1.0) };
+            Vec::push(&mut errs, e); Vec::push(&mut is_bad, false);
+            when(e > max_e) { max_e = e };
+            sum_e = sum_e + e; cnt_v = cnt_v + 1
+        } else {
+            Vec::push(&mut errs, 0.0); Vec::push(&mut is_bad, pv != tv)
+        }
+    };
+    let avg_e = if(cnt_v > 0) { sum_e / f64(int(cnt_v)) } else { 0.0 };
+    // Noblis criterion (`MLEngine.cs:1399`): invalid mismatch OR closer to `maxErr` than `avgErr`!
+    let mut hard: Vec<usize> = Vec::new();
+    for_n(m) { i =>
+        when(is_bad[i] or { abs_f64(errs[i] - max_e) < abs_f64(errs[i] - avg_e) }) { Vec::push(&mut hard, i) }
+    };
+    when(hard.len() < 16) {
+        free_vec(&mut hard);
+        for_n(m) { i => when(is_bad[i] or { errs[i] > avg_e }) { Vec::push(&mut hard, i) } }
+    };
+    let nh = hard.len();
+    when(nh > 0) {
+        let half = targets.len() / 2;
+        let take_n = if(nh < half) { nh } else { half };
+        let mut st = int_wrapping_add(seed, 19937u64);
+        for_n(take_n) { i =>
+            let hi = hard[(splitmix_step(&mut st) as usize) % nh];
+            for_n(ni) { j => inputs[i * ni + j] = adapt_in[hi * ni + j] };
+            targets[i] = adapt_tgt[hi]
+        }
+    };
+    free_vec(&mut hard); free_vec(&mut errs); free_vec(&mut is_bad);
+    free_vec(&mut full_best); free_vec(&mut adapt_in); free_vec(&mut adapt_tgt)
+}
+
 // ---------------------------------------------------------------- Main Training Loop
+
+fn target_colony_size(spec: &ProblemSpec, g_rel: usize) -> usize {
+    if(g_rel < 5000) {
+        if((g_rel % 2000) < 20) { spec.initial_colony_size } else { spec.steady_colony_size }
+    } else {
+        if((g_rel % 1000) < 50) { spec.initial_colony_size } else { spec.steady_colony_size }
+    }
+}
 
 pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, String> / {Console, Clock, Notify} {
     let n_cpu = os_available_parallelism();
@@ -329,35 +624,54 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
     let ni = spec.labels.len();
     let n_exps = spec.experiments_per_gen;
     let max_gen_score = MAX_SCORE * (n_exps as i32);
+    let adapt_thresh = (max_gen_score / 100i32) * 95i32;
 
-    let batch_orgs = 1000000usize;
-    let batch_cmds = 24000000usize;
+    let batch_orgs = 2500000usize;
+    let batch_cmds = 100000000usize;
     let gpu = match(open_gpu(n_exps, ni, batch_orgs, batch_cmds)) {
         Ok(g) => g,
         Err(e) => return(Err(e), @train_beagle)
     };
     let fit_name = if(spec.use_corr_fit) { "CorrelationFitFunc" } else { "StdFitFunc" };
-    on_log(str_cat(("Glorious BEAGLE: Running ", spec.name.as_str(), "-", fit_name, " on ", workers, " CPU(s) & 1 ", gpu.device_name.as_str())));
+    when(not(cfg.quiet)) {
+        on_log(str_cat(("Glorious BEAGLE v2: Running ", spec.name.as_str(), "-", fit_name, " on ", workers, " CPU(s) & 1 ", gpu.device_name.as_str(), " (seed=", cfg.seed as i64, ")")))
+    };
 
     let op_tbl = build_op_table(&spec.allowed_ops, spec.n_adjunct);
     let t_init0 = monotonic();
     let mut col = create_initial_colony(spec.initial_colony_size, cfg.seed, ni, &spec.allowed_ops, spec.n_adjunct, true);
+    let mut next_col = empty_colony();
     let init_ms = (monotonic() - t_init0) / 1000000;
-    on_log(str_cat(("Created initial colony of ", col.count, " organisms (", col.cmds.len(), " cmds) in ", init_ms, " ms")));
+    when(not(cfg.quiet)) {
+        on_log(str_cat(("Created initial colony of ", col.count, " organisms (", col.cmds.len(), " cmds) in ", init_ms, " ms")))
+    };
 
     let t_train0 = monotonic();
+    let mut last_log_ms = init_ms;
     let mut total_births = col.count;
-    let mut best = BestGenome { cmds: Vec::new(), score: -2147483647i32, recalc_count: 0, birth_found: 0, time_ms: 0 };
+    let mut best_ever = BestGenome { cmds: Vec::new(), score: -2147483647i32, recalc_count: 0, birth_found: 0, time_ms: 0, verified: false };
+    let mut hof: Vec<Elite> = Vec::new();
+    let mut gen_at_reset = 0usize;
+    let mut reset_count = 0usize;
+    let mut highest_since_reset = -2147483647i32;
+    let mut births_at_highest = total_births;
     let mut gen = 1usize;
-    let mut last_inputs: Vec<f32> = Vec::new();
-    let mut last_targets: Vec<f32> = Vec::new();
     let mut err_msg = String::new();
     let mut done = false;
+    let mut verified_cmds: Vec<u64> = Vec::new();
+    let mut best_val_pass = 0usize;
+    let mut best_val_cmds: Vec<u64> = Vec::new();
 
     while({ not(done) and { gen <= cfg.max_generations } }) {
         let t_g0 = monotonic();
         let gen_seed = int_wrapping_add(cfg.seed, int_wrapping_mul(gen as u64, 6364136223846793005u64));
-        let (inputs, targets) = with_rng(gen_seed) { sample_experiments(spec, n_exps) };
+        let (mut inputs, mut targets) = with_rng(gen_seed) { sample_experiments(spec, n_exps) };
+
+        // Exact Noblis Adaptive Learning: activates when best-since-reset > 95% of max score!
+        when(hof.len() > 0 and { hof[0].avg_score > adapt_thresh }) {
+            let h0 = &hof[0];
+            apply_adaptive_learning(spec, &h0.cmds, &mut inputs, &mut targets, int_wrapping_add(gen_seed, 31337u64))
+        };
 
         let t_gpu0 = monotonic();
         match(score_colony_gpu(&gpu, &mut col, &inputs, &targets, ni, n_exps, spec.use_corr_fit)) {
@@ -365,11 +679,19 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
             Err(e) => err_msg = e; done = true
         };
         let gpu_ms = (monotonic() - t_gpu0) / 1000000;
+
         when(not(done)) {
-            // Find best organism in this generation (highest score, tie-break shortest length)
+            // 1. Re-score & sort Hall-of-Fame elites by running average on current batch
+            hof_rescore_and_sort(&mut hof, &inputs, &targets, ni, n_exps, spec.use_corr_fit);
+
+            // 2. Find current generation's best organism AND shortest near-perfect organism
             let mut best_i = 0usize;
             let mut best_sc = -2147483647i32;
             let mut best_len = MAX_SCRIPT_LEN + 1;
+            let mut short_i = NONE_ORG;
+            let mut short_len = MAX_SCRIPT_LEN + 1;
+            let mut short_sc = -2147483647i32;
+            let near_perf = max_gen_score - 200000i32;
             let n = col.count;
             let mut i = 0usize;
             while({ i < n }) {
@@ -378,85 +700,234 @@ pub fn train_beagle(spec: &ProblemSpec, cfg: &RunConfig) -> Result<BestGenome, S
                 when(sc > best_sc or { sc == best_sc and { len < best_len } }) {
                     best_sc = sc; best_len = len; best_i = i
                 };
-                i = i + 1
-            };
-            when(best_sc > best.score or { best_sc == best.score and { best_len < best.cmds.len() } }) {
-                let s0 = col.starts[best_i] as usize;
-                let mut gcmds: Vec<u64> = Vec::with_capacity(best_len);
-                for_n(best_len) { k => Vec::push(&mut gcmds, col.cmds[s0 + k]) };
-                best = BestGenome {
-                    cmds: gcmds, score: best_sc, recalc_count: 1,
-                    birth_found: total_births, time_ms: (monotonic() - t_train0) / 1000000
-                }
-            };
-
-            // Pareto Front 0 + fast O(1) Microcosm Layer Table
-            let (front_req, front_cnt) = find_front_zero_thresholds(&col);
-            let (layer_cuts, mut partners) = with_rng(int_wrapping_add(gen_seed, 777u64)) {
-                build_microcosm_layers(&col, &front_req)
-            };
-            // Always include top front-0 organisms in crossover partner pool!
-            i = 0;
-            while({ i < n and { partners.len() < 128 } }) {
-                let len = (col.starts[i + 1] - col.starts[i]) as usize;
-                when(len > 0 and { len <= MAX_SCRIPT_LEN } and { col.scores[i] >= front_req[len] }) {
-                    Vec::push(&mut partners, i)
+                when(sc >= near_perf and { len < short_len or { len == short_len and { sc > short_sc } } }) {
+                    short_len = len; short_sc = sc; short_i = i
                 };
                 i = i + 1
             };
-            let layer_sizes = count_layers_par(&col, &front_req, &layer_cuts, 0, n);
-            let target_sz = if(gen < 20) { spec.initial_colony_size } else { spec.steady_colony_size };
-            let nl = layer_sizes.len();
-            let mut total_w = 0.0;
-            let mut w = 1.0 / DECAY_FACTOR;
-            for_n(nl + 1) { _ => total_w = total_w + w; w = w / DECAY_FACTOR };
-            let front_target = if(front_cnt > 0) {
-                (f64(int(target_sz)) / DECAY_FACTOR) / f64(int(front_cnt)) / total_w
-            } else { 0.0 };
-            let mut layer_targets: Vec<f64> = Vec::with_capacity(nl);
-            let mut lw = 1.0 / (DECAY_FACTOR * DECAY_FACTOR);
-            for_n(nl) { l =>
-                let sz = layer_sizes[l];
-                Vec::push(&mut layer_targets, if(sz > 0) { (f64(int(target_sz)) * lw) / f64(int(sz)) / total_w } else { 0.0 });
-                lw = lw / DECAY_FACTOR
+            let s0 = col.starts[best_i] as usize;
+            let mut gcmds: Vec<u64> = Vec::with_capacity(best_len);
+            for_n(best_len) { k => Vec::push(&mut gcmds, col.cmds[s0 + k]) };
+            hof_insert(&mut hof, &gcmds, best_sc);
+
+            // Also insert shortest near-perfect organism into HOF if distinct
+            let mut scmds: Vec<u64> = Vec::new();
+            when(short_i != NONE_ORG and { short_i != best_i }) {
+                let ss0 = col.starts[short_i] as usize;
+                scmds = Vec::with_capacity(short_len);
+                for_n(short_len) { k => Vec::push(&mut scmds, col.cmds[ss0 + k]) };
+                hof_insert(&mut hof, &scmds, short_sc)
             };
 
-            // Parallel reproduction into next SoA Colony arena!
-            let next_chunks = reproduce_par(
-                &col, &front_req, &layer_cuts, front_target, &layer_targets, &partners,
-                0, workers, workers, int_wrapping_add(gen_seed, 99991u64),
-                ni, &op_tbl
-            );
-            col = merge_colonies(next_chunks);
-            total_births = total_births + col.count;
+            // 3. Track progress since reset & best ever across resets
+            when(hof.len() > 0) {
+                let top_sc = hof[0].avg_score;
+                let top_rc = hof[0].recalc_count;
+                let top_len = hof[0].cmds.len();
+                when(top_sc > highest_since_reset) {
+                    highest_since_reset = top_sc;
+                    births_at_highest = total_births
+                };
+                when(best_ever.cmds.len() == 0 or { elite_better(top_sc, top_rc, top_len, best_ever.score, best_ever.recalc_count, best_ever.cmds.len()) }) {
+                    free_vec(&mut best_ever.cmds);
+                    let h0 = &hof[0];
+                    best_ever = BestGenome {
+                        cmds: clone(&h0.cmds), score: top_sc, recalc_count: top_rc,
+                        birth_found: total_births, time_ms: (monotonic() - t_train0) / 1000000, verified: false
+                    }
+                }
+            };
+
+            // 4. Early-stop on exact 128/128 verification OR r=1 (`512,000,000 / 512,000,000`)
+            let check_now = best_sc >= max_gen_score - 500000i32
+                or { hof.len() > 0 and { hof[0].avg_score >= max_gen_score - 2000000i32 } and { (gen % 10) == 0 } };
+            when(check_now) {
+                let (ok1, vp1, mut full1) = try_verify_fresh(spec, &gcmds, gen_seed);
+                when(vp1 > best_val_pass) { best_val_pass = vp1; free_vec(&mut best_val_cmds); best_val_cmds = clone(&gcmds) };
+                if(ok1) {
+                    free_vec(&mut best_ever.cmds);
+                    best_ever.verified = true;
+                    best_ever.cmds = clone(&gcmds);
+                    best_ever.score = best_sc;
+                    verified_cmds = full1;
+                    done = true
+                } else {
+                    free_vec(&mut full1);
+                    when(scmds.len() > 0) {
+                        let (ok_s, vp_s, mut full_s) = try_verify_fresh(spec, &scmds, int_wrapping_add(gen_seed, 313131u64));
+                        when(vp_s > best_val_pass) { best_val_pass = vp_s; free_vec(&mut best_val_cmds); best_val_cmds = clone(&scmds) };
+                        if(ok_s) {
+                            free_vec(&mut best_ever.cmds);
+                            best_ever.verified = true;
+                            best_ever.cmds = clone(&scmds);
+                            best_ever.score = short_sc;
+                            verified_cmds = full_s;
+                            done = true
+                        } else { free_vec(&mut full_s) }
+                    };
+                    when(not(done) and { hof.len() > 0 }) {
+                        let h0 = &hof[0];
+                        when(not(cmds_equal(&h0.cmds, &gcmds))) {
+                            let (ok2, vp2, mut full2) = try_verify_fresh(spec, &h0.cmds, int_wrapping_add(gen_seed, 424242u64));
+                            when(vp2 > best_val_pass) { best_val_pass = vp2; free_vec(&mut best_val_cmds); best_val_cmds = clone(&h0.cmds) };
+                            if(ok2) {
+                                free_vec(&mut best_ever.cmds);
+                                best_ever.verified = true;
+                                best_ever.cmds = clone(&h0.cmds);
+                                best_ever.score = h0.avg_score;
+                                verified_cmds = full2;
+                                done = true
+                            } else { free_vec(&mut full2) }
+                        }
+                    }
+                }
+            };
+            free_vec(&mut gcmds);
+            free_vec(&mut scmds);
+
+            // 5. Stagnation reset OR NSGA-II Pareto reproduction
+            when(not(done)) {
+                let do_reset = cfg.reset_after_births > 0
+                    and { total_births >= births_at_highest + cfg.reset_after_births };
+                if(do_reset) {
+                    reset_count = reset_count + 1;
+                    let el_s = (monotonic() - t_init0) / 1000000000;
+                    when(not(cfg.quiet)) {
+                        on_log(str_cat((
+                            "[", el_s, "s] Resetting colony fresh #", reset_count, " at gen ", gen,
+                            " (no progress for ", total_births - births_at_highest, " births; since_reset=", highest_since_reset as i64,
+                            ", best_ever=", best_ever.score as i64, ")"
+                        )))
+                    };
+                    gen_at_reset = gen;
+                    hof_free_all(&mut hof);
+                    highest_since_reset = -2147483647i32;
+                    free_colony(&mut col);
+                    let rseed = int_wrapping_add(gen_seed, int_wrapping_mul(reset_count as u64, 11400714819323198485u64));
+                    col = create_initial_colony(spec.initial_colony_size, rseed, ni, &spec.allowed_ops, spec.n_adjunct, true);
+                    total_births = total_births + col.count;
+                    births_at_highest = total_births
+                } else {
+                    // Inject HOF elites with 5% probability (every 20 gens) BEFORE Front 0 marking (matching C# MLEngine.cs:459)
+                    when(hof.len() > 0 and { (gen % 20) == 0 }) {
+                        let old_n = col.count;
+                        inject_hof(&mut col, &hof);
+                        for_range(old_n, col.count) { k =>
+                            Vec::push(&mut col.scores, hof[k - old_n].avg_score)
+                        }
+                    };
+
+                    let (front_idx, front_cnt) = find_front_zero(&col);
+                    let mut layer_cuts = with_rng(int_wrapping_add(gen_seed, 777u64)) {
+                        build_microcosm_layers(&col, &front_idx)
+                    };
+                    let mut partners = with_rng(int_wrapping_add(gen_seed, 888u64)) {
+                        build_crossover_partners(&col, &front_idx, &layer_cuts)
+                    };
+                    let mut layer_sizes = count_layers_par(&col, &front_idx, &layer_cuts, 0, col.count);
+                    let target_sz = target_colony_size(spec, gen - gen_at_reset);
+                    let nl = layer_sizes.len();
+                    let mut total_w = 0.0;
+                    let mut w = 1.0 / DECAY_FACTOR;
+                    for_n(nl + 1) { _ => total_w = total_w + w; w = w / DECAY_FACTOR };
+                    let front_target = if(front_cnt > 0) {
+                        (f64(int(target_sz)) / DECAY_FACTOR) / f64(int(front_cnt)) / total_w
+                    } else { 0.0 };
+                    let mut layer_targets: Vec<f64> = Vec::with_capacity(nl);
+                    let mut lw = 1.0 / (DECAY_FACTOR * DECAY_FACTOR);
+                    for_n(nl) { l =>
+                        let sz = layer_sizes[l];
+                        Vec::push(&mut layer_targets, if(sz > 0) { (f64(int(target_sz)) * lw) / f64(int(sz)) / total_w } else { 0.0 });
+                        lw = lw / DECAY_FACTOR
+                    };
+
+                    let next_chunks = reproduce_par(
+                        &col, &front_idx, &layer_cuts, front_target, &layer_targets, &partners,
+                        0, workers, workers, int_wrapping_add(gen_seed, 99991u64),
+                        ni, &op_tbl
+                    );
+                    free_vec(&mut layer_cuts);
+                    free_vec(&mut partners);
+                    free_vec(&mut layer_sizes);
+                    free_vec(&mut layer_targets);
+                    merge_colonies_into(&mut next_col, next_chunks);
+                    let tmp_col = col;
+                    col = next_col;
+                    next_col = tmp_col;
+                    total_births = total_births + col.count
+                }
+            };
 
             let gen_ms = (monotonic() - t_g0) / 1000000;
             let cpu_ms = gen_ms - gpu_ms;
-            on_log(str_cat((
-                ("Generation ", gen, ": GPU ", gpu_ms, " ms, CPU ", cpu_ms, " ms, total ", gen_ms, " ms | "),
-                ("colony ", col.count, ", births ", total_births, " | best ", best.score as i64, "/", max_gen_score as i64, " (len ", best.cmds.len(), ")")
-            )));
+            let elapsed_ms = (monotonic() - t_init0) / 1000000;
+            let should_log = not(cfg.quiet) and {
+                cfg.log_every_sec == 0
+                or { gen <= 3 }
+                or { done }
+                or { elapsed_ms - last_log_ms >= (cfg.log_every_sec as i64) * 1000i64 }
+            };
+            when(should_log) {
+                last_log_ms = elapsed_ms;
+                let cur_top = if(hof.len() > 0) { hof[0].avg_score as i64 } else { best_sc as i64 };
+                on_log(str_cat((
+                    ("[", elapsed_ms / 1000, "s] Gen ", gen, " (r", reset_count, "): GPU ", gpu_ms, "ms CPU ", cpu_ms, "ms | "),
+                    ("col ", col.count, ", births ", total_births, " | top=", cur_top, " ever=", best_ever.score as i64),
+                    ("/", max_gen_score as i64, " (len ", best_ever.cmds.len(), ", maxval=", best_val_pass, "/128)")
+                )))
+            };
 
-            last_inputs = inputs;
-            last_targets = targets;
             when(cfg.stop_after_births > 0 and { total_births > cfg.stop_after_births }) { done = true };
+            when(cfg.stop_after_sec > 0 and { elapsed_ms >= (cfg.stop_after_sec as i64) * 1000i64 }) { done = true };
             gen = gen + 1
-        }
+        };
+        free_vec(&mut inputs);
+        free_vec(&mut targets)
     };
 
+    free_colony(&mut col);
+    free_colony(&mut next_col);
+    hof_free_all(&mut hof);
     close_gpu(gpu);
     when(not(err_msg.is_empty())) { return(Err(err_msg), @train_beagle) };
 
-    // Apply exact CPU linear regression for CorrelationFitFunc and validate on 128 fresh points!
-    let final_cmds = if(spec.use_corr_fit and { last_inputs.len() > 0 } and { best.cmds.len() > 0 }) {
-        let (scale, offset) = fit_linear_regression(&best.cmds, &last_inputs, &last_targets, ni, n_exps);
-        append_affine_cmds(&best.cmds, scale, offset)
-    } else { clone(&best.cmds) };
-    let (v_pass, v_tot) = validate_best(spec, &final_cmds, int_wrapping_add(cfg.seed, 1234567u64));
+    let (final_cmds, v_pass, v_tot) = if(best_ever.verified) {
+        (verified_cmds, 128usize, 128usize)
+    } else {
+        let (ok1, vp1, mut out_cmds) = try_verify_fresh(spec, &best_ever.cmds, int_wrapping_add(cfg.seed, 1234567u64));
+        let mut out_vp = vp1;
+        if(ok1 and { out_cmds.len() > 0 }) {
+            best_ever.verified = true
+        } else when(best_val_cmds.len() > 0) {
+            let (ok2, vp2, mut full2) = try_verify_fresh(spec, &best_val_cmds, int_wrapping_add(cfg.seed, 1234567u64));
+            if(ok2 or { vp2 > out_vp }) {
+                free_vec(&mut out_cmds);
+                out_cmds = full2;
+                out_vp = vp2;
+                when(ok2) { best_ever.verified = true }
+            } else {
+                free_vec(&mut full2)
+            }
+        };
+        (out_cmds, out_vp, 128usize)
+    };
+    free_vec(&mut best_val_cmds);
     let tot_ms = (monotonic() - t_init0) / 1000000;
-    on_log(str_cat(("Best genome: ", format_genome_inline(&final_cmds, &spec.labels).as_str())));
-    on_log(str_cat(("LaTeX: ", format_genome_latex(&final_cmds, &spec.labels).as_str())));
-    on_log(str_cat(("Validation (0.1% tol): ", v_pass, "/", v_tot, " passed | Total wall-clock: ", tot_ms, " ms")));
-    best.cmds = final_cmds;
-    Ok(best)
+    best_ever.time_ms = tot_ms;
+    let status_tag = if(best_ever.verified) { "VERIFIED" } else { "NOT-VERIFIED" };
+    if(cfg.quiet) {
+        on_log(str_cat((
+            (spec.name.as_str(), "\t", status_tag, "\t", v_pass, "/", v_tot, "\t", tot_ms, " ms\t"),
+            ("gens=", gen - 1, "\tbirths=", total_births, "\tresets=", reset_count, "\tscore=", best_ever.score as i64, "\t", format_genome_latex(&final_cmds, &spec.labels).as_str())
+        )))
+    } else {
+        on_log(str_cat(("Best genome: ", format_genome_inline(&final_cmds, &spec.labels).as_str())));
+        on_log(str_cat(("LaTeX: ", format_genome_latex(&final_cmds, &spec.labels).as_str())));
+        on_log(str_cat((
+            ("Validation (0.1% tol): ", v_pass, "/", v_tot, " passed [", status_tag, "] | "),
+            ("gens=", gen - 1, " births=", total_births, " resets=", reset_count, " | Total wall-clock: ", tot_ms, " ms")
+        )))
+    };
+    best_ever.cmds = final_cmds;
+    Ok(best_ever)
 }

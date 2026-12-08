@@ -4,7 +4,9 @@
 // Single-binary Host + Embedded RTX 3080 PTX (`#[gpu_kernel] #[launch_bounds(512, 2)] #[smem(2048)] #[fast_math]`).
 //
 // Usage:
-//   beagle [RunFeynman=1|2] [Quadratic] [Circle] [Benchmark] [StdFit] [StopAfterBirths=N] [ColonySize=N] [MaxGen=N] [--test]
+//   beagle [RunFeynman=1..100] [Quadratic] [Circle] [Benchmark] [StdFit]
+//          [StopAfterBirths=N] [StopAfterSec=N] [StopAfterMin=N] [ResetAfterBirths=N]
+//          [ColonySize=N] [MaxGen=N] [Seed=N] [LogEverySec=N] [Quiet] [--test]
 
 pub mod vm;
 pub mod genome;
@@ -13,10 +15,14 @@ pub mod problems;
 pub mod engine;
 
 use std::vec::{Vec};
-use std::host::{run_host, println, eprintln, args, exit};
-use vm::{OP_LOAD, OP_SQUARE, OP_SIGN, OP_EXP, OP_SQRT, OP_CONST, OP_MUL, cmd_only, cmd_idx, cmd_const, eval_commands_f64, format_genome_latex, host_expf};
-use problems::{make_problem};
-use engine::{RunConfig, Notify, on_log, train_beagle};
+use std::host::{run_host, println, eprintln, args, exit, monotonic};
+use vm::{
+    OP_LOAD, OP_SQUARE, OP_SIGN, OP_EXP, OP_SQRT, OP_CONST, OP_MUL, OP_DIV, OP_SUB, OP_DUP, OP_SIN, OP_SWAP,
+    cmd_only, cmd_idx, cmd_const, eval_commands_f64, format_genome_latex, host_expf, fmt_f64
+};
+use problems::{make_problem, sample_experiments};
+use genome::{with_rng};
+use engine::{RunConfig, Notify, on_log, train_beagle, build_full_cmds, validate_best};
 
 fn parse_usize_clean(s: &str, fallback: usize) -> usize {
     let (bs, mut acc, mut any) = (s.as_bytes(), 0usize, false);
@@ -29,55 +35,92 @@ fn parse_usize_clean(s: &str, fallback: usize) -> usize {
 }
 
 fn run_self_tests() -> Bool / {std::host::Console} {
-    // Test exact Feynman Eq1 Gaussian formula on our CPU VM: sqrt(exp(-theta^2)) * 0.39894228
-    let cmds = Vec::from_array([
-        cmd_idx(OP_LOAD, 0u32),
-        cmd_only(OP_SQUARE),
-        cmd_only(OP_SIGN),
-        cmd_only(OP_EXP),
-        cmd_only(OP_SQRT),
-        cmd_const(0.39894228f32),
-        cmd_only(OP_MUL)
+    // 1. Test exact Feynman Eq1 Gaussian formula on CPU VM
+    let cmds1 = Vec::from_array([
+        cmd_idx(OP_LOAD, 0u32), cmd_only(OP_SQUARE), cmd_only(OP_SIGN),
+        cmd_only(OP_EXP), cmd_only(OP_SQRT), cmd_const(0.39894228f32), cmd_only(OP_MUL)
     ]);
     let inputs = Vec::from_array([1.5f32]);
-    let got = eval_commands_f64(&inputs, 0, &cmds, 0, cmds.len());
+    let got = eval_commands_f64(&inputs, 0, &cmds1, 0, cmds1.len());
     let want = (host_expf(-1.5f32 * 1.5f32 * 0.5f32) / 2.50662827f32) as f64;
     let diff = if(got > want) { got - want } else { want - got };
     let labels = Vec::from_array([String::from("Theta")]);
-    println(str_cat(("Self-test Eq1 LaTeX: ", format_genome_latex(&cmds, &labels).as_str())).as_str());
-    diff < 0.00001
+    println(str_cat(("Self-test Eq1 LaTeX: ", format_genome_latex(&cmds1, &labels).as_str())).as_str());
+
+    // 2. Test exact Feynman Eq44 Planck Radiation Law: (h*w^3) / (c^2 * (exp(h*w/(k*T)) - 1)) (+ linear regression 1/pi^2)
+    let sp44 = make_problem(44, 100, true);
+    let cmds44 = Vec::from_array([
+        cmd_idx(OP_LOAD, 0u32), cmd_idx(OP_LOAD, 1u32), cmd_only(OP_DUP), cmd_only(OP_SQUARE),
+        cmd_only(OP_MUL), cmd_only(OP_MUL),
+        cmd_idx(OP_LOAD, 2u32), cmd_only(OP_SQUARE), cmd_only(OP_DIV),
+        cmd_idx(OP_LOAD, 0u32), cmd_idx(OP_LOAD, 1u32), cmd_only(OP_MUL),
+        cmd_idx(OP_LOAD, 3u32), cmd_only(OP_DIV), cmd_idx(OP_LOAD, 4u32), cmd_only(OP_DIV),
+        cmd_only(OP_EXP), cmd_const(1.0f32), cmd_only(OP_SUB), cmd_only(OP_DIV)
+    ]);
+    let (in44, tg44) = with_rng(4444u64) { sample_experiments(&sp44, 512) };
+    let full44 = build_full_cmds(&sp44, &cmds44, &in44, &tg44);
+    let (p44, t44) = validate_best(&sp44, &full44, 4445u64);
+    println(str_cat(("Self-test Eq44 exact validation: ", p44, "/", t44, " | ", format_genome_latex(&full44, &sp44.labels).as_str())).as_str());
+
+    // 3. Test exact Feynman Eq90: (p*E*t/h) * (sin((w-w0)*t/2) / ((w-w0)*t/2))^2
+    let sp90 = make_problem(90, 100, true);
+    let cmds90 = Vec::from_array([
+        cmd_idx(OP_LOAD, 0u32), cmd_idx(OP_LOAD, 1u32), cmd_only(OP_MUL),
+        cmd_idx(OP_LOAD, 2u32), cmd_only(OP_MUL), cmd_idx(OP_LOAD, 3u32), cmd_only(OP_DIV),
+        cmd_idx(OP_LOAD, 4u32), cmd_idx(OP_LOAD, 5u32), cmd_only(OP_SUB),
+        cmd_idx(OP_LOAD, 2u32), cmd_only(OP_MUL), cmd_const(2.0f32), cmd_only(OP_DIV),
+        cmd_only(OP_DUP), cmd_only(OP_SIN),
+        cmd_only(OP_SWAP), cmd_only(OP_DIV), cmd_only(OP_SQUARE), cmd_only(OP_MUL)
+    ]);
+    let (in90, tg90) = with_rng(9090u64) { sample_experiments(&sp90, 512) };
+    let full90 = build_full_cmds(&sp90, &cmds90, &in90, &tg90);
+    let (p90, t90) = validate_best(&sp90, &full90, 9091u64);
+    println(str_cat(("Self-test Eq90 exact validation: ", p90, "/", t90, " | ", format_genome_latex(&full90, &sp90.labels).as_str())).as_str());
+
+    diff < 0.00001 and { p44 == t44 } and { p90 == t90 }
 }
 
 fn main() {
     run_host({
         let a = match(args()) { Ok(v) => v, Err(_) => Vec::new() };
-        let (mut problem_id, mut colony_override, mut stop_births, mut max_gen) = (1usize, 0usize, 2000000usize, 1000usize);
-        let (mut use_corr, mut test_only, mut seed) = (true, false, 1337u64);
+        let (mut problem_id, mut colony_override, mut stop_births, mut stop_sec, mut max_gen) = (1usize, 0usize, 0usize, 0usize, 1000000usize);
+        let (mut reset_births, mut log_every_sec) = (600000000usize, 0usize);
+        let (mut use_corr, mut test_only, mut quiet, mut seed) = (true, false, false, 1337u64);
         for_range(1, a.len()) { i =>
             let s = a[i].as_str();
             if(s == "--test") { test_only = true }
+            else if(s == "Quiet" or { s == "quiet" } or { s == "--quiet" }) { quiet = true }
             else if(s == "StdFit" or { s == "stdfit" }) { use_corr = false }
-            else if(s == "Quadratic" or { s == "quadratic" }) { problem_id = 3 }
-            else if(s == "Circle" or { s == "circle" }) { problem_id = 4 }
+            else if(s == "Quadratic" or { s == "quadratic" }) { problem_id = 101 }
+            else if(s == "Circle" or { s == "circle" }) { problem_id = 102 }
             else if(s == "Benchmark" or { s == "benchmark" }) { problem_id = 0 }
             else if(s.starts_with("RunFeynman=")) { problem_id = parse_usize_clean(s.slice(11, s.len()), 1) }
-            else if(s.starts_with("StopAfterBirths=")) { stop_births = parse_usize_clean(s.slice(16, s.len()), 2000000) }
+            else if(s.starts_with("StopAfterBirths=")) { stop_births = parse_usize_clean(s.slice(16, s.len()), 0) }
+            else if(s.starts_with("StopAfterSec=")) { stop_sec = parse_usize_clean(s.slice(13, s.len()), 0) }
+            else if(s.starts_with("StopAfterMin=")) { stop_sec = parse_usize_clean(s.slice(13, s.len()), 0) * 60 }
+            else if(s.starts_with("ResetAfterBirths=")) { reset_births = parse_usize_clean(s.slice(17, s.len()), 600000000) }
+            else if(s.starts_with("LogEverySec=")) { log_every_sec = parse_usize_clean(s.slice(12, s.len()), 0) }
             else if(s.starts_with("ColonySize=")) { colony_override = parse_usize_clean(s.slice(11, s.len()), 0) }
-            else if(s.starts_with("MaxGen=")) { max_gen = parse_usize_clean(s.slice(7, s.len()), 1000) }
+            else if(s.starts_with("MaxGen=")) { max_gen = parse_usize_clean(s.slice(7, s.len()), 1000000) }
             else when(s.starts_with("Seed=")) { seed = parse_usize_clean(s.slice(5, s.len()), 1337) as u64 }
         };
+        when(seed == 0u64) { seed = (monotonic() as u64) };
+        when(stop_births == 0 and { stop_sec == 0 } and { max_gen == 1000000 }) { stop_sec = 60 };
         if(test_only) {
             if(run_self_tests()) { println("BEAGLE_VM_TEST_OK") }
             else { eprintln("BEAGLE_VM_TEST_FAIL"); exit(1i32) }
         } else {
             let spec = make_problem(problem_id, colony_override, use_corr);
-            let cfg = RunConfig { stop_after_births: stop_births, max_generations: max_gen, seed: seed };
+            let cfg = RunConfig {
+                stop_after_births: stop_births, stop_after_sec: stop_sec, max_generations: max_gen,
+                reset_after_births: reset_births, log_every_sec: log_every_sec, seed: seed, quiet: quiet
+            };
             let res = handle { train_beagle(&spec, &cfg) }() {
                 r => r,
                 on_log(msg) => println(msg.as_str())
             };
             match(res) {
-                Ok(_) => (),
+                Ok(b) => when(not(b.verified)) { exit(1i32) },
                 Err(e) => eprintln(e.as_str()); exit(1i32)
             }
         }

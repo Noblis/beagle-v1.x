@@ -166,6 +166,37 @@ pub fn host_cosf(x: f32) -> f32 { unsafe { cosf(x) } }
 pub fn host_logf(x: f32) -> f32 { unsafe { logf(x) } }
 pub fn host_powf(x: f32, y: f32) -> f32 { unsafe { powf(x, y) } }
 
+#[inline(always)]
+pub fn fold_unary_f32(op: u32, a: f32) -> (Bool, f32) {
+    let r = if(op == OP_SIGN) { 0.0f32 - a }
+        else if(op == OP_SQUARE) { a * a }
+        else if(op == OP_CUBE) { a * a * a }
+        else if(op == OP_SQRT) { unsafe { sqrtf(a) } }
+        else if(op == OP_CBRT) { unsafe { cbrtf(a) } }
+        else if(op == OP_LN) { unsafe { logf(a) } }
+        else if(op == OP_SIN) { unsafe { sinf(a) } }
+        else if(op == OP_COS) { unsafe { cosf(a) } }
+        else if(op == OP_TAN) { unsafe { tanf(a) } }
+        else if(op == OP_ARCSIN) { unsafe { asinf(a) } }
+        else if(op == OP_ARCCOS) { unsafe { acosf(a) } }
+        else if(op == OP_ARCTAN) { unsafe { atanf(a) } }
+        else if(op == OP_TANH) { unsafe { tanhf(a) } }
+        else if(op == OP_EXP) { unsafe { expf(a) } }
+        else { return((false, 0.0f32), @fold_unary_f32) };
+    (is_valid_f32(r), r)
+}
+
+#[inline(always)]
+pub fn fold_binary_f32(op: u32, a: f32, b: f32) -> (Bool, f32) {
+    let r = if(op == OP_ADD) { a + b }
+        else if(op == OP_SUB) { a - b }
+        else if(op == OP_MUL) { a * b }
+        else if(op == OP_DIV) { a / b }
+        else if(op == OP_POW) { unsafe { powf(a, b) } }
+        else { return((false, 0.0f32), @fold_binary_f32) };
+    (is_valid_f32(r), r)
+}
+
 // Host double-precision VM evaluator (mirrors `CodeMachine64.cs` for linear regression & validation).
 pub fn eval_commands_f64(inputs: &Vec<f32>, in_off: usize, cmds: &Vec<u64>, start: usize, len: usize) -> f64 {
     let mut stk = [0.0; 32];

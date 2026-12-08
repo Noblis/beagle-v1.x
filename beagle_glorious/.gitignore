@@ -1,0 +1,5 @@
+.glorious-cache/
+logs_*/
+beagle-glo*
+engine_v2_saved.txt
+*.bak

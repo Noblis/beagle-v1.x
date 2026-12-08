@@ -127,116 +127,140 @@ const SMEM_WB: u32    = 960u32;
 const SMEM_WC: u32    = 1088u32;
 const SMEM_MEANS: u32 = 1216u32;
 
-// Cold fallback VM for the rare ~0.5% of organisms whose stack depth exceeds 8 or
-// live clipboard slots exceed 4. Kept `#[inline(never)]` so the hot kernels have
+// Cold fallback VM for the rare <0.1% of organisms whose stack depth exceeds 8 or
+// live clipboard slots exceed 8. Kept `#[inline(never)]` so the hot kernels have
 // ZERO `.local` stack frame bytes and run 100% in hardware registers!
 #[inline(never)]
 #[fast_math]
 fn gpu_eval_vm_slow(cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, in_base: u64) -> f32 {
-    let mut stack = [0.0f32; 32];
+    let mut stack = [0.0f32; 48];
     let mut sp = 0u32;
-    let mut clip_use = [0u32; 32];
-    let mut clip_id = [0u32; 32];
-    let mut clip_val = [0.0f32; 32];
+    let mut clip_k = [0u32; 16];
+    let mut clip_val = [0.0f32; 16];
+    let mut bad = 0u32;
 
     let mut pc = 0u32;
-    while({ pc < n_cmds }) {
+    while({ pc < n_cmds and { bad == 0u32 } }) {
         let cmd = gpu_ld_global_u64(cmds_ptr, (s0_off + pc) as u64);
         let op = int_and(cmd, 255u64) as u32;
         if(op == OP_LOAD) {
-            let idx = int_and(int_shr(cmd, 8u64), 16777215u64);
-            stack[sp as usize] = gpu_ld_global_f32(inputs_ptr, in_base + idx);
-            sp = sp + 1u32
+            if(sp >= 48u32) { bad = 1u32 } else {
+                let idx = int_and(int_shr(cmd, 8u64), 16777215u64);
+                stack[sp as usize] = gpu_ld_global_f32(inputs_ptr, in_base + idx);
+                sp = sp + 1u32
+            }
         } else if(op == OP_CONST) {
-            stack[sp as usize] = gpu_f32_from_bits(int_shr(cmd, 32u64) as u32);
-            sp = sp + 1u32
+            if(sp >= 48u32) { bad = 1u32 } else {
+                stack[sp as usize] = gpu_f32_from_bits(int_shr(cmd, 32u64) as u32);
+                sp = sp + 1u32
+            }
         } else if(op == OP_ADD) {
-            let a = stack[(sp - 2u32) as usize]; let b = stack[(sp - 1u32) as usize];
-            stack[(sp - 2u32) as usize] = gpu_f32_add(a, b); sp = sp - 1u32
+            if(sp < 2u32) { bad = 1u32 } else {
+                let a = stack[(sp - 2u32) as usize]; let b = stack[(sp - 1u32) as usize];
+                stack[(sp - 2u32) as usize] = gpu_f32_add(a, b); sp = sp - 1u32
+            }
         } else if(op == OP_SUB) {
-            let a = stack[(sp - 2u32) as usize]; let b = stack[(sp - 1u32) as usize];
-            stack[(sp - 2u32) as usize] = gpu_f32_sub(a, b); sp = sp - 1u32
+            if(sp < 2u32) { bad = 1u32 } else {
+                let a = stack[(sp - 2u32) as usize]; let b = stack[(sp - 1u32) as usize];
+                stack[(sp - 2u32) as usize] = gpu_f32_sub(a, b); sp = sp - 1u32
+            }
         } else if(op == OP_MUL) {
-            let a = stack[(sp - 2u32) as usize]; let b = stack[(sp - 1u32) as usize];
-            stack[(sp - 2u32) as usize] = gpu_f32_mul(a, b); sp = sp - 1u32
+            if(sp < 2u32) { bad = 1u32 } else {
+                let a = stack[(sp - 2u32) as usize]; let b = stack[(sp - 1u32) as usize];
+                stack[(sp - 2u32) as usize] = gpu_f32_mul(a, b); sp = sp - 1u32
+            }
         } else if(op == OP_DIV) {
-            let a = stack[(sp - 2u32) as usize]; let b = stack[(sp - 1u32) as usize];
-            stack[(sp - 2u32) as usize] = gpu_f32_div(a, b); sp = sp - 1u32
+            if(sp < 2u32) { bad = 1u32 } else {
+                let a = stack[(sp - 2u32) as usize]; let b = stack[(sp - 1u32) as usize];
+                stack[(sp - 2u32) as usize] = gpu_f32_div(a, b); sp = sp - 1u32
+            }
         } else if(op == OP_DUP) {
-            stack[sp as usize] = stack[(sp - 1u32) as usize]; sp = sp + 1u32
+            if(sp < 1u32 or { sp >= 48u32 }) { bad = 1u32 } else {
+                stack[sp as usize] = stack[(sp - 1u32) as usize]; sp = sp + 1u32
+            }
         } else if(op == OP_DEL) {
-            sp = sp - 1u32
+            if(sp < 1u32) { bad = 1u32 } else { sp = sp - 1u32 }
         } else if(op == OP_SWAP) {
-            let a = stack[(sp - 2u32) as usize]; let b = stack[(sp - 1u32) as usize];
-            stack[(sp - 2u32) as usize] = b; stack[(sp - 1u32) as usize] = a
+            if(sp < 2u32) { bad = 1u32 } else {
+                let a = stack[(sp - 2u32) as usize]; let b = stack[(sp - 1u32) as usize];
+                stack[(sp - 2u32) as usize] = b; stack[(sp - 1u32) as usize] = a
+            }
         } else if(op == OP_SIGN) {
-            stack[(sp - 1u32) as usize] = 0.0f32 - stack[(sp - 1u32) as usize]
+            if(sp < 1u32) { bad = 1u32 } else { stack[(sp - 1u32) as usize] = 0.0f32 - stack[(sp - 1u32) as usize] }
         } else if(op == OP_SQUARE) {
-            let a = stack[(sp - 1u32) as usize]; stack[(sp - 1u32) as usize] = gpu_f32_mul(a, a)
+            if(sp < 1u32) { bad = 1u32 } else { let a = stack[(sp - 1u32) as usize]; stack[(sp - 1u32) as usize] = gpu_f32_mul(a, a) }
         } else if(op == OP_CUBE) {
-            let a = stack[(sp - 1u32) as usize]; stack[(sp - 1u32) as usize] = gpu_f32_mul(gpu_f32_mul(a, a), a)
+            if(sp < 1u32) { bad = 1u32 } else { let a = stack[(sp - 1u32) as usize]; stack[(sp - 1u32) as usize] = gpu_f32_mul(gpu_f32_mul(a, a), a) }
         } else if(op == OP_SQRT) {
-            stack[(sp - 1u32) as usize] = gpu_f32_sqrt(stack[(sp - 1u32) as usize])
+            if(sp < 1u32) { bad = 1u32 } else { stack[(sp - 1u32) as usize] = gpu_f32_sqrt(stack[(sp - 1u32) as usize]) }
         } else if(op == OP_CBRT) {
-            stack[(sp - 1u32) as usize] = gpu_cbrt_f32(stack[(sp - 1u32) as usize])
+            if(sp < 1u32) { bad = 1u32 } else { stack[(sp - 1u32) as usize] = gpu_cbrt_f32(stack[(sp - 1u32) as usize]) }
         } else if(op == OP_LN) {
-            stack[(sp - 1u32) as usize] = gpu_ln_f32(stack[(sp - 1u32) as usize])
+            if(sp < 1u32) { bad = 1u32 } else { stack[(sp - 1u32) as usize] = gpu_ln_f32(stack[(sp - 1u32) as usize]) }
         } else if(op == OP_SIN) {
-            stack[(sp - 1u32) as usize] = gpu_f32_sin(stack[(sp - 1u32) as usize])
+            if(sp < 1u32) { bad = 1u32 } else { stack[(sp - 1u32) as usize] = gpu_f32_sin(stack[(sp - 1u32) as usize]) }
         } else if(op == OP_COS) {
-            stack[(sp - 1u32) as usize] = gpu_f32_cos(stack[(sp - 1u32) as usize])
+            if(sp < 1u32) { bad = 1u32 } else { stack[(sp - 1u32) as usize] = gpu_f32_cos(stack[(sp - 1u32) as usize]) }
         } else if(op == OP_TAN) {
-            let a = stack[(sp - 1u32) as usize]; stack[(sp - 1u32) as usize] = gpu_f32_div(gpu_f32_sin(a), gpu_f32_cos(a))
+            if(sp < 1u32) { bad = 1u32 } else { let a = stack[(sp - 1u32) as usize]; stack[(sp - 1u32) as usize] = gpu_f32_div(gpu_f32_sin(a), gpu_f32_cos(a)) }
         } else if(op == OP_ARCSIN) {
-            stack[(sp - 1u32) as usize] = gpu_asin_f32(stack[(sp - 1u32) as usize])
+            if(sp < 1u32) { bad = 1u32 } else { stack[(sp - 1u32) as usize] = gpu_asin_f32(stack[(sp - 1u32) as usize]) }
         } else if(op == OP_ARCCOS) {
-            stack[(sp - 1u32) as usize] = gpu_acos_f32(stack[(sp - 1u32) as usize])
+            if(sp < 1u32) { bad = 1u32 } else { stack[(sp - 1u32) as usize] = gpu_acos_f32(stack[(sp - 1u32) as usize]) }
         } else if(op == OP_ARCTAN) {
-            stack[(sp - 1u32) as usize] = gpu_atan_f32(stack[(sp - 1u32) as usize])
+            if(sp < 1u32) { bad = 1u32 } else { stack[(sp - 1u32) as usize] = gpu_atan_f32(stack[(sp - 1u32) as usize]) }
         } else if(op == OP_TANH) {
-            stack[(sp - 1u32) as usize] = gpu_tanh_f32(stack[(sp - 1u32) as usize])
+            if(sp < 1u32) { bad = 1u32 } else { stack[(sp - 1u32) as usize] = gpu_tanh_f32(stack[(sp - 1u32) as usize]) }
         } else if(op == OP_EXP) {
-            stack[(sp - 1u32) as usize] = gpu_exp_f32(stack[(sp - 1u32) as usize])
+            if(sp < 1u32) { bad = 1u32 } else { stack[(sp - 1u32) as usize] = gpu_exp_f32(stack[(sp - 1u32) as usize]) }
         } else if(op == OP_POW) {
-            let a = stack[(sp - 2u32) as usize]; let b = stack[(sp - 1u32) as usize];
-            stack[(sp - 2u32) as usize] = gpu_f32_exp2(gpu_f32_mul(b, gpu_f32_log2(a))); sp = sp - 1u32
+            if(sp < 2u32) { bad = 1u32 } else {
+                let a = stack[(sp - 2u32) as usize]; let b = stack[(sp - 1u32) as usize];
+                stack[(sp - 2u32) as usize] = gpu_f32_exp2(gpu_f32_mul(b, gpu_f32_log2(a))); sp = sp - 1u32
+            }
         } else if(op == OP_COPY) {
-            let id = int_and(int_shr(cmd, 8u64), 16777215u64) as u32;
-            let val = stack[(sp - 1u32) as usize];
-            let mut k = 0u32;
-            while({ k < 32u32 }) {
-                if(clip_use[k as usize] == 0u32) {
-                    clip_use[k as usize] = 1u32; clip_id[k as usize] = id; clip_val[k as usize] = val; k = 32u32
-                } else { k = k + 1u32 }
+            if(sp < 1u32) { bad = 1u32 } else {
+                let key = (int_and(int_shr(cmd, 8u64), 16777215u64) as u32) + 1u32;
+                let val = stack[(sp - 1u32) as usize];
+                let mut k = 0u32;
+                while({ k < 16u32 }) {
+                    if(clip_k[k as usize] == 0u32) {
+                        clip_k[k as usize] = key; clip_val[k as usize] = val; k = 16u32
+                    } else { k = k + 1u32 }
+                }
             }
         } else when(op == OP_PASTE) {
-            let id = int_and(int_shr(cmd, 8u64), 16777215u64) as u32;
-            let mut v = gpu_f32_from_bits(2143289344u32);
-            let mut k = 0u32;
-            while({ k < 32u32 }) {
-                if(clip_use[k as usize] != 0u32 and { clip_id[k as usize] == id }) {
-                    clip_use[k as usize] = 0u32; v = clip_val[k as usize]; k = 32u32
-                } else { k = k + 1u32 }
-            };
-            stack[sp as usize] = v; sp = sp + 1u32
+            if(sp >= 48u32) { bad = 1u32 } else {
+                let key = (int_and(int_shr(cmd, 8u64), 16777215u64) as u32) + 1u32;
+                let mut v = gpu_f32_from_bits(2143289344u32);
+                let mut k = 0u32;
+                while({ k < 16u32 }) {
+                    if(clip_k[k as usize] == key) {
+                        clip_k[k as usize] = 0u32; v = clip_val[k as usize]; k = 16u32
+                    } else { k = k + 1u32 }
+                };
+                stack[sp as usize] = v; sp = sp + 1u32
+            }
         };
         pc = pc + 1u32
     };
-    stack[0]
+    if(bad != 0u32 or { sp == 0u32 }) { gpu_f32_from_bits(2143289344u32) } else { stack[0] }
 }
 
-// Hot zero-`.local` 8-deep register-TOS + 4-slot register-clipboard VM!
-// Covers >99% of GP organisms with ZERO local-memory instructions.
+// Hot zero-`.local` 8-deep register-TOS + 8-slot packed register-clipboard VM!
+// Covers >99.9% of GP organisms (including deep len 80-100 scripts with 6-8 live COPY/PASTE slots)
+// with ZERO local-memory instructions.
 #[inline(always)]
 #[fast_math]
 fn gpu_eval_smem_vm(cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, in_base: u64) -> f32 {
     let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let (mut s4, mut s5, mut s6, mut s7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let mut sp = 0u32;
-    let (mut c0_u, mut c0_id, mut c0_v) = (0u32, 0u32, 0.0f32);
-    let (mut c1_u, mut c1_id, mut c1_v) = (0u32, 0u32, 0.0f32);
-    let (mut c2_u, mut c2_id, mut c2_v) = (0u32, 0u32, 0.0f32);
-    let (mut c3_u, mut c3_id, mut c3_v) = (0u32, 0u32, 0.0f32);
+    // Packed clipboard keys: 0 = empty, non-zero = id + 1 (saves 8 registers!)
+    let (mut c0_k, mut c1_k, mut c2_k, mut c3_k) = (0u32, 0u32, 0u32, 0u32);
+    let (mut c4_k, mut c5_k, mut c6_k, mut c7_k) = (0u32, 0u32, 0u32, 0u32);
+    let (mut c0_v, mut c1_v, mut c2_v, mut c3_v) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut c4_v, mut c5_v, mut c6_v, mut c7_v) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let mut need_slow = 0u32;
 
     let mut pc = 0u32;
@@ -302,20 +326,28 @@ fn gpu_eval_smem_vm(cmds_ptr: u64, s0_off: u32, n_cmds: u32, inputs_ptr: u64, in
             s0 = gpu_f32_exp2(gpu_f32_mul(s0, gpu_f32_log2(s1)));
             s1 = s2; s2 = s3; s3 = s4; s4 = s5; s5 = s6; s6 = s7; sp = sp - 1u32
         } else if(op == OP_COPY) {
-            let id = int_and(int_shr(cmd, 8u64), 16777215u64) as u32;
-            if(c0_u == 0u32) { c0_u = 1u32; c0_id = id; c0_v = s0 }
-            else if(c1_u == 0u32) { c1_u = 1u32; c1_id = id; c1_v = s0 }
-            else if(c2_u == 0u32) { c2_u = 1u32; c2_id = id; c2_v = s0 }
-            else if(c3_u == 0u32) { c3_u = 1u32; c3_id = id; c3_v = s0 }
+            let key = (int_and(int_shr(cmd, 8u64), 16777215u64) as u32) + 1u32;
+            if(c0_k == 0u32) { c0_k = key; c0_v = s0 }
+            else if(c1_k == 0u32) { c1_k = key; c1_v = s0 }
+            else if(c2_k == 0u32) { c2_k = key; c2_v = s0 }
+            else if(c3_k == 0u32) { c3_k = key; c3_v = s0 }
+            else if(c4_k == 0u32) { c4_k = key; c4_v = s0 }
+            else if(c5_k == 0u32) { c5_k = key; c5_v = s0 }
+            else if(c6_k == 0u32) { c6_k = key; c6_v = s0 }
+            else if(c7_k == 0u32) { c7_k = key; c7_v = s0 }
             else { need_slow = 1u32 }
         } else when(op == OP_PASTE) {
             if(sp >= 8u32) { need_slow = 1u32 } else {
-                let id = int_and(int_shr(cmd, 8u64), 16777215u64) as u32;
+                let key = (int_and(int_shr(cmd, 8u64), 16777215u64) as u32) + 1u32;
                 let mut v = gpu_f32_from_bits(2143289344u32);
-                if(c0_u != 0u32 and { c0_id == id }) { c0_u = 0u32; v = c0_v }
-                else if(c1_u != 0u32 and { c1_id == id }) { c1_u = 0u32; v = c1_v }
-                else if(c2_u != 0u32 and { c2_id == id }) { c2_u = 0u32; v = c2_v }
-                else if(c3_u != 0u32 and { c3_id == id }) { c3_u = 0u32; v = c3_v } else { () };
+                if(c0_k == key) { c0_k = 0u32; v = c0_v }
+                else if(c1_k == key) { c1_k = 0u32; v = c1_v }
+                else if(c2_k == key) { c2_k = 0u32; v = c2_v }
+                else if(c3_k == key) { c3_k = 0u32; v = c3_v }
+                else if(c4_k == key) { c4_k = 0u32; v = c4_v }
+                else if(c5_k == key) { c5_k = 0u32; v = c5_v }
+                else if(c6_k == key) { c6_k = 0u32; v = c6_v }
+                else if(c7_k == key) { c7_k = 0u32; v = c7_v } else { () };
                 s7 = s6; s6 = s5; s5 = s4; s4 = s3; s3 = s2; s2 = s1; s1 = s0; s0 = v; sp = sp + 1u32
             }
         };
@@ -435,20 +467,46 @@ pub fn beagle_eval_corr(
         let l_yy = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WC + loff) } else { 0.0f32 };
         sxy = warp_reduce_sum_f32(l_xy);
         sxx = warp_reduce_sum_f32(l_xx);
-        syy = warp_reduce_sum_f32(l_yy)
+        syy = warp_reduce_sum_f32(l_yy);
+        when(lane == 0u32) {
+            let sl_raw = if(sxx > 1.0e-36f32 and { syy > 1.0e-36f32 } and { gpu_is_valid_f32(sxy) != 0u32 } and { gpu_is_valid_f32(sxx) != 0u32 }) {
+                gpu_f32_div(sxy, sxx)
+            } else { 0.0f32 };
+            let sl = if(gpu_is_valid_f32(sl_raw) != 0u32) { sl_raw } else { 0.0f32 };
+            gpu_st_shared_f32(SMEM_MEANS + 8u32, sl)
+        }
+    };
+    gpu_syncthreads();
+
+    // Phase 3: Zero-cancellation residual sum-of-squares `sse = sum((dy - slope * dx)^2) = syy * (1 - r^2)`.
+    // Eliminates f32 cancellation near r=1 and ULP=32 saturation at 512,000,000 (resolves down to 1e-10)!
+    let slope = gpu_ld_shared_f32(SMEM_MEANS + 8u32);
+    let resid = if(both_v != 0u32) { gpu_f32_fma(0.0f32 - slope, dx, dy) } else { 0.0f32 };
+    let w_sse = warp_reduce_sum_f32(gpu_f32_mul(resid, resid));
+    when(lane == 0u32) { gpu_st_shared_f32(SMEM_WA + int_shl(wid, 2u32), w_sse) };
+    gpu_syncthreads();
+    let mut sse = 0.0f32;
+    when(wid == 0u32) {
+        let l_sse = if(lane < nwarps) { gpu_ld_shared_f32(SMEM_WA + int_shl(lane, 2u32)) } else { 0.0f32 };
+        sse = warp_reduce_sum_f32(l_sse)
     };
 
     when(tid == 0u32) {
-        let ok = gpu_is_valid_f32(sxy) != 0u32 and { gpu_is_valid_f32(sxx) != 0u32 } and { gpu_is_valid_f32(syy) != 0u32 };
+        let ok = gpu_is_valid_f32(sxy) != 0u32 and { gpu_is_valid_f32(sxx) != 0u32 } and { gpu_is_valid_f32(syy) != 0u32 } and { gpu_is_valid_f32(sse) != 0u32 };
         let score: i32 = if(ok) {
-            let r = if(sxx > 1.0e-28f32 and { syy > 1.0e-28f32 }) {
-                gpu_f32_div(gpu_f32_div(sxy, gpu_f32_sqrt(sxx)), gpu_f32_sqrt(syy))
-            } else { 0.0f32 };
-            let r2_raw = gpu_f32_mul(r, r);
-            let r2 = if(gpu_is_valid_f32(r2_raw) != 0u32) { gpu_f32_min(1.0f32, r2_raw) } else { 0.0f32 };
-            let r4 = gpu_f32_mul(r2, r2);
-            let r8 = gpu_f32_mul(r4, r4);
-            let good_part = gpu_f32_to_i32(gpu_f32_fma(gpu_f32_mul(1000000.0f32, gpu_f32_from_u32(vc_total)), r8, 0.5f32));
+            let u_raw = if(sxx > 1.0e-36f32 and { syy > 1.0e-36f32 }) {
+                gpu_f32_div(sse, syy)
+            } else { 1.0f32 };
+            let u = if(gpu_is_valid_f32(u_raw) != 0u32) { gpu_f32_min(1.0f32, gpu_f32_max(0.0f32, u_raw)) } else { 1.0f32 };
+            // Exact Horner form for 1 - r^8 = 1 - (1 - u)^4 = u * (4 - u * (6 - u * (4 - u)))
+            let p1 = gpu_f32_sub(4.0f32, u);
+            let p2 = gpu_f32_fma(0.0f32 - u, p1, 6.0f32);
+            let p3 = gpu_f32_fma(0.0f32 - u, p2, 4.0f32);
+            let delta = gpu_f32_mul(u, p3);
+            let max_v = MAX_SCORE * (vc_total as i32);
+            let deficit = gpu_f32_to_i32(gpu_f32_fma(gpu_f32_mul(1000000.0f32, gpu_f32_from_u32(vc_total)), delta, 0.5f32));
+            let deficit_c = if(deficit < 0i32) { 0i32 } else if(deficit > max_v) { max_v } else { deficit };
+            let good_part = max_v - deficit_c;
             let mism = (n_exps as i32) - (vc_total as i32) - (inv_match as i32);
             good_part - MAX_SCORE * (mism - (inv_match as i32))
         } else {
@@ -575,7 +633,14 @@ pub fn score_colony_gpu(
     use_corr: Bool
 ) -> Result<(), String> {
     let n = col.count;
-    when(col.scores.len() != n) { col.scores = Vec::filled(n, 0i32) };
+    let cur_sl = col.scores.len();
+    if(cur_sl < n) {
+        Vec::reserve(&mut col.scores, n - cur_sl);
+        let mut k = cur_sl;
+        while({ k < n }) { Vec::push(&mut col.scores, 0i32); k = k + 1 }
+    } else when(cur_sl > n) {
+        Vec::truncate(&mut col.scores, n)
+    };
     when(n == 0) { return(Ok(()), @score_colony_gpu) };
 
     match(ev.d_inputs.upload_f32(inputs)) { Ok(_) => (), Err(rc) => return(Err(str_cat(("upload inputs: ", rc as i64))), @score_colony_gpu) };
