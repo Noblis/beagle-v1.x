@@ -14,7 +14,8 @@ public static class CommandSpanMutationExt
         var randomPct = Rnd.Random.Next(100);
 
         int mutationsCount;
-        //if (randomPct < 1) return;
+        //if (randomPct < 15) return;
+        //if (Rnd.Random.Next(10) < 5) return; 
         if (randomPct < 33) mutationsCount = 1; // 33%
         else if (randomPct < 55) mutationsCount = 2; // 22%
         else if (randomPct < 70) mutationsCount = 3; // 15%
@@ -27,9 +28,13 @@ public static class CommandSpanMutationExt
         else if (randomPct < 98) mutationsCount = 10; // 1%
         else if (randomPct < 99) mutationsCount = 11; // 1%
         else mutationsCount = 12; // 1%
+        //if (randomPct < 50) return;
+        //else if (randomPct < 75) mutationsCount = 1;
+        //else mutationsCount = 2;
         //mutationsCount = Rnd.Random.Next(2)+1;
+        //mutationsCount = Rnd.Random.Next(3);
         //mutationsCount = Rnd.Random.Next(5) + 1;
-        //mutationsCount = 1;
+        mutationsCount = 1;
 
         for (var i = 0; i < mutationsCount; i++)
         {
@@ -499,17 +504,22 @@ public static class CommandSpanMutationExt
                 var idx = me[addr].Idx;
                 var pasteAddr = me.GetPasteAddr(idx, addr);
                 int newCopyAddr = Rnd.Random.Next(pasteAddr-1)+1;
+                
                 me.Insert(ref length, newCopyAddr, commandAtAddr);
+                
                 if (newCopyAddr < addr) offset = 1;
+                
                 me.RemoveAt(ref length, addr+offset);
+                
                 if (newCopyAddr > addr) return 1;
+                
                 return 0;
 
             }
             // ToDo: maybe move copy to new address?
 
             //60% chance to modify existing const
-            if (commandAtAddr.Operation == OpEnum.Const && Rnd.Random.Next(100) < 60)
+            if (commandAtAddr.Operation == OpEnum.Const && Rnd.Random.Next(100) < 90)
             {
                 var rnd = Rnd.Random.Next(100);
 
@@ -543,12 +553,23 @@ public static class CommandSpanMutationExt
                 {
                     me[addr] = new Command(OpEnum.Const, MathF.Round(commandAtAddr.ConstValue));
                 }
+                else if (rnd > 0)
+                {
+                    if (Rnd.Random.Next(2)<1)
+                    {
+                        me[addr] = new Command(OpEnum.Const, Rnd.Random.NextSingle() * 20.0f - 10.0f);
+                    }
+                    else
+                    {
+                        me[addr] = new Command(OpEnum.Const, Rnd.Random.Next(21) - 10);
+                    }
+                }
                 else if (rnd > 20) //20%
                 {
                     me[addr] = new Command(OpEnum.Const,
                         commandAtAddr.ConstValue * (Rnd.Random.NextSingle() * 0.5f + 1f));
                 }
-                else //25%
+                else //20%  |25%
                 {
                     me[addr] = new Command(OpEnum.Const,
                         commandAtAddr.ConstValue / (Rnd.Random.NextSingle() * 0.5f + 1f));

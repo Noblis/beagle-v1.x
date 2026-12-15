@@ -367,7 +367,7 @@ class BeagleRegressor:
     def modelExpression(self):
         if self.model is None:
             raise ValueError("Model not fitted yet.")
-        return self.model.modelExpression(self.n_features_in_)
+        return self.model.modelExpression()
 
     def get_params(self):
         return {
@@ -396,7 +396,9 @@ public class PythonMLSetup : MLSetup
             .Where(line => !string.IsNullOrWhiteSpace(line))
             .Select(line =>
                 line.Split(',')
-                    .Select(v => float.Parse(v.Trim()))
+                    .Select(v => string.IsNullOrWhiteSpace(v) 
+    ? float.NaN 
+    : float.Parse(v.Trim(), System.Globalization.CultureInfo.InvariantCulture))//.Select(v => float.Parse(v.Trim()))
                     .ToArray()
             ).ToList();
 
@@ -471,9 +473,9 @@ public class PythonMLSetup : MLSetup
 
     def _set_remove_redundant_commands(self):
         if self.remove_redundand_commands:
-            return "\t\tpublic override bool RemoveRedundantCommands => true;\n"
+            return "\t\tpublic override bool RemoveRedundantCommandsAfterMutation => true;\n"
         return f"""
-                    \t\tpublic override bool RemoveRedundantCommands => false;\n"""
+                    \t\tpublic override bool RemoveRedundantCommandsAfterMutation => false;\n"""
 
     def _set_input_labels(self):
         if self.variable_names is None:

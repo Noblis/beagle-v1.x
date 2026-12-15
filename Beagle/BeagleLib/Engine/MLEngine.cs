@@ -491,6 +491,36 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         SetParetoLayersInMicrocosm();
         #endregion
 
+        //resampling first layer
+        // Record per-organism layer + tier for offspring targets
+        Parallel.For(0, _organismsCount, i =>
+        {
+            var organism = _organisms[i]!;
+            CalcEstimatedParetoLayerForOrganism(organism);
+            if (!_organisms[i]!.IsInParetoFrontZero) Interlocked.Increment(ref _perLayerSizes[organism.Layer]);
+        });
+        Parallel.For(0, ParetoMicrocosmSize, i =>
+        {
+            do
+            {
+                int pick = Rnd.Random.Next(_organismsCount);
+                _microcosmOrganisms[i] = _organisms[pick]!;
+            }
+            while (_microcosmOrganisms[i].Layer<0 && _microcosmOrganisms[i].Layer>1);
+
+            _perLayerSizes[i] = 0;
+        });
+        Parallel.For(0, _organismsCount, i =>
+        {
+            var organism = _organisms[i]!;
+            if (!_organisms[i]!.IsInParetoFrontZero) organism.Layer = -1000;
+        });
+
+        #region set up layers in mictocosm
+        SetParetoLayersInMicrocosm();
+        #endregion
+        //end resampling
+
         #region births and deaths loop, reset colony if needed, swap _organisms and _newbornOrganisms arrays
         using (new ConsoleTimer("births and deaths loop, reset colony if needed, swap _organisms and _newbornOrganisms arrays", _showProfilingInfo))
         {
@@ -571,9 +601,9 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
 
                 else
                 {
-                    frontTargetPerMember = 100;//_paretoFrontZeroCount > 0 ? 
-                        //1.0f / PerLayerOffspringGenerationDecayFactor * targetColonySize / _paretoFrontZeroCount : 
-                        //0.0f;
+                    frontTargetPerMember = _paretoFrontZeroCount > 0 ? 
+                        1.0f / PerLayerOffspringGenerationDecayFactor * targetColonySize / _paretoFrontZeroCount : 
+                        0.0f;
                 }
 
                 // Non-front: geometric decay across layers, divided by layer size
@@ -594,7 +624,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                     }
                     else
                     {
-                        _perLayerOffspringTargets[l] = targetColonySize / MathF.Pow(PerLayerOffspringGenerationDecayFactor, l + 1/*2*/) / _perLayerSizes[l] / totalWeight;
+                        _perLayerOffspringTargets[l] = targetColonySize / MathF.Pow(PerLayerOffspringGenerationDecayFactor, l + 2) / _perLayerSizes[l] / totalWeight;
                     }
                 }
 
@@ -665,14 +695,14 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
                     while (pctProb > 0);
                 });
                 //MarkTrueParetoFrontOrganismsInColony();
-                for (int elites = 0; elites < _organismsCount; elites++)
-                {
-                    if (_organisms[elites]!.IsInParetoFrontZero)
-                    {
-                        var idx = Interlocked.Increment(ref _newbornOrganismsCount);
-                        _newbornOrganisms[idx] = Organism.CreateByCopyingCommandsFromPartOfSpan(_organisms[elites]!.Commands, _organisms[elites]!.Commands.Length);
-                    }
-                }
+                //for (int elites = 0; elites < _organismsCount; elites++)
+                //{
+                //    if (_organisms[elites]!.IsInParetoFrontZero)
+                //    {
+                //        var idx = Interlocked.Increment(ref _newbornOrganismsCount);
+                //        _newbornOrganisms[idx] = Organism.CreateByCopyingCommandsFromPartOfSpan(_organisms[elites]!.Commands, _organisms[elites]!.Commands.Length);
+                //    }
+                //}
                 //move current colony into dead pool and null the _organisms array
                 //int frontCount = 0;
                 //for (int fc=0; fc<_organismsCount; fc++)
@@ -964,7 +994,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         //assign layers and fill _microcosmOrganisms array with organisms with assigned layers
         int microcosmOrganismCount = 0;
         int currentLayer = 0;
-        while (microcosmOrganismCount < ParetoMicrocosmSize)
+        while (microcosmOrganismCount < ParetoMicrocosmSize) //tmp added currentLayer<10
         {
             var previousScore = int.MinValue;
             for (var i = 0; i < BConfig.MaxScriptLength; i++)
@@ -1031,7 +1061,7 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         {
             Debug.Assert(_mostAccurateInLengthBucketOrganisms[i] == null || _mostAccurateInLengthBucketOrganisms[i]!.Commands.Length == i + 1);
             var mostAccurateInCurrentBucket = _mostAccurateInLengthBucketOrganisms[i];
-            if (mostAccurateInCurrentBucket != null && mostAccurateInCurrentBucket.Score > previousScore)
+            if (mostAccurateInCurrentBucket != null && mostAccurateInCurrentBucket.Score >= previousScore) //added >= rather than > 
             {
                 mostAccurateInCurrentBucket.Layer = -1;
                 _paretoFrontZeroCount++;
@@ -1616,15 +1646,15 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
     #region Pareto Selection
     private int _paretoFrontZeroCount;
 
-#pragma warning disable IDE0044
+    #pragma warning disable IDE0044
     public bool _turboParetoSearch = false;             //toggle for extreme greedy Pareto front search
     #pragma warning restore IDE0044
 
-    public const int ParetoMicrocosmSize = 100;//100;                //toggle for different sample sizes
+    public const int ParetoMicrocosmSize = 100;                //toggle for different sample sizes
     public const int CrossoverLayerThreshold = 3;       //change the number of layers used for monte-carlo elite pareto pool 
     public const int CrossoverPartnerPoolSize = 10_000; //size of monte-carlo elite pareto pool
 
-    public const float PerLayerOffspringGenerationDecayFactor = 1.5f;
+    public const float PerLayerOffspringGenerationDecayFactor = 2.0f;//1.5f;
     public const float ComplexityQuantizationFactor = 1.0f;
     public const int ComplexityMinValue = 5;
     #endregion
