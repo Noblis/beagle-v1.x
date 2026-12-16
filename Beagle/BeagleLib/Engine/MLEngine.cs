@@ -501,12 +501,14 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
         });
         Parallel.For(0, ParetoMicrocosmSize, i =>
         {
+            _microcosmAddCheckCount[i] = 0;
             do
             {
                 int pick = Rnd.Random.Next(_organismsCount);
                 _microcosmOrganisms[i] = _organisms[pick]!;
+                _microcosmAddCheckCount[i]++;
             }
-            while (_microcosmOrganisms[i].Layer<0 && _microcosmOrganisms[i].Layer>1);
+            while (_microcosmOrganisms[i].Layer<0 && _microcosmOrganisms[i].Layer>1);// && _microcosmAddCheckCount[i]<100);
 
             _perLayerSizes[i] = 0;
         });
@@ -1657,6 +1659,8 @@ public class MLEngine<TMLSetup, TFitFunc> : MLEngineCore
     public const float PerLayerOffspringGenerationDecayFactor = 2.0f;//1.5f;
     public const float ComplexityQuantizationFactor = 1.0f;
     public const int ComplexityMinValue = 5;
+
+    public readonly int[] _microcosmAddCheckCount = new int[ParetoMicrocosmSize];
     #endregion
 
     #region Adaptive Learning

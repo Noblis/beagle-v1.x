@@ -94,7 +94,7 @@ public static class MainKernel
                     if (denominator != 0.0) rSquared = sxy * sxy / denominator;
                     int mismatches = (int)numberOfExperiments - validCount - invalidMatchCount;
                     var rSquared2 = rSquared * rSquared;
-                    score = (int)Math.Round(BConfig.MaxScore * validCount * rSquared2 * rSquared2) - BConfig.MaxScore * (mismatches - invalidMatchCount);
+                    score = (int)Math.Round(BConfig.MaxScore * validCount * rSquared2*rSquared2) - BConfig.MaxScore * (mismatches - invalidMatchCount);
                 }
                 else
                 {

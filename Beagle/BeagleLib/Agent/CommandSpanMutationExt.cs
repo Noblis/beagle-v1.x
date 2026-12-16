@@ -680,7 +680,7 @@ public static class CommandSpanMutationExt
                 return addrDelta;
             }
 
-            if (newStackSize < 1) return 0;
+            //if (newStackSize < 1) return 0;
 
             //Special handling for replacing paste
             if (commandAtAddr.Operation == OpEnum.Paste)

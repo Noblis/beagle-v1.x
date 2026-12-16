@@ -22,10 +22,10 @@ public abstract class FeynmanMLSetup : MLSetup
     public sealed override int TargetColonySize(int generation)
     {
         if (generation < 20) return 5_000_000;
-        return 300_000; //250_000;
+        return 1000000; //300_000; //250_000;
     }
 
     public sealed override long TotalBirthsToResetColonyIfNoProgress => 1_000_000_000;
-    public sealed override OpEnum[] GetAllowedOperations() => base.GetAllowedOperations().Where(x => x != OpEnum.Cbrt && x != OpEnum.Cube && x != OpEnum.Pow).ToArray();
+    public sealed override OpEnum[] GetAllowedOperations() => base.GetAllowedOperations().Where(x => x != OpEnum.Cbrt && x != OpEnum.Cube && x != OpEnum.Pow /*&& x != OpEnum.Arccos && x != OpEnum.Arcsin && x != OpEnum.Arctan && x != OpEnum.Tanh && x != OpEnum.Sin && x != OpEnum.Cos && x != OpEnum.Tan*/).ToArray();
     #endregion
 }
