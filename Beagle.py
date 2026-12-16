@@ -409,7 +409,7 @@ public class PythonMLSetup : MLSetup
     public override (float[], float) GetNextInputsAndCorrectOutput(float[] inputs)
     {
         //Read from csv file
-        CsvDataGenerator("PythonData.csv");
+        if (_rows.Count == 0) CsvDataGenerator("PythonData.csv");
 
         var row = _rows[Rnd.Random.Next(_rows.Count)];
 
