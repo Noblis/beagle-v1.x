@@ -7,12 +7,18 @@ public class Eq90 : FeynmanMLSetup
     #region Overrides
     public override (float[], float) GetNextInputsAndCorrectOutput(float[] inputs)
     {
-        var p = 1 + Rnd.Random.NextSingle() * 2;
-        var e = 1 + Rnd.Random.NextSingle() * 2;
-        var t = 1 + Rnd.Random.NextSingle() * 2;
-        var h = 1 + Rnd.Random.NextSingle() * 2;
-        var w = 1 + Rnd.Random.NextSingle() * 4;
-        var w0 = 1 + Rnd.Random.NextSingle() * 4;
+        //var p = 1 + Rnd.Random.NextSingle() * 2;
+        //var e = 1 + Rnd.Random.NextSingle() * 2;
+        //var t = 1 + Rnd.Random.NextSingle() * 2;
+        //var h = 1 + Rnd.Random.NextSingle() * 2;
+        //var w = 1 + Rnd.Random.NextSingle() * 4;
+        //var w0 = 1 + Rnd.Random.NextSingle() * 4;
+        var p = Rnd.Random.NextSingle() * 10 -5;
+        var e = Rnd.Random.NextSingle() * 10 - 5;
+        var t = Rnd.Random.NextSingle() * 10 - 5;
+        var h = Rnd.Random.NextSingle() * 10 - 5;
+        var w = Rnd.Random.NextSingle() * 10 - 5;
+        var w0 = Rnd.Random.NextSingle() * 10 - 5;
 
         inputs[0] = p;
         inputs[1] = e;
