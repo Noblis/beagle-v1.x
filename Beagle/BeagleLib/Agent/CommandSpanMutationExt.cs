@@ -1,5 +1,4 @@
-﻿using System.ComponentModel.Design;
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using BeagleLib.Engine;
 using BeagleLib.Util;
 using BeagleLib.VM;
@@ -11,30 +10,32 @@ public static class CommandSpanMutationExt
     #region Mutation Methods
     public static void Mutate(this Span<Command> me, ref int mutationCommandsLength, byte inputsCount, OpEnum[] allowedOperations, int allowedAdjunctOperationsCount)
     {
-        var randomPct = Rnd.Random.Next(100);
+        //var randomPct = Rnd.Random.Next(100);
 
-        int mutationsCount;
+        //int mutationsCount;
         //if (randomPct < 15) return;
         //if (Rnd.Random.Next(10) < 5) return; 
-        if (randomPct < 33) mutationsCount = 1; // 33%
-        else if (randomPct < 55) mutationsCount = 2; // 22%
-        else if (randomPct < 70) mutationsCount = 3; // 15%
-        else if (randomPct < 80) mutationsCount = 4; // 10%
-        else if (randomPct < 87) mutationsCount = 5; // 7%
-        else if (randomPct < 91) mutationsCount = 6; // 4%
-        else if (randomPct < 94) mutationsCount = 7; // 3%
-        else if (randomPct < 96) mutationsCount = 8; // 2%
-        else if (randomPct < 97) mutationsCount = 9; // 1%
-        else if (randomPct < 98) mutationsCount = 10; // 1%
-        else if (randomPct < 99) mutationsCount = 11; // 1%
-        else mutationsCount = 12; // 1%
+
+        //if (randomPct < 33) mutationsCount = 1; // 33%
+        //else if (randomPct < 55) mutationsCount = 2; // 22%
+        //else if (randomPct < 70) mutationsCount = 3; // 15%
+        //else if (randomPct < 80) mutationsCount = 4; // 10%
+        //else if (randomPct < 87) mutationsCount = 5; // 7%
+        //else if (randomPct < 91) mutationsCount = 6; // 4%
+        //else if (randomPct < 94) mutationsCount = 7; // 3%
+        //else if (randomPct < 96) mutationsCount = 8; // 2%
+        //else if (randomPct < 97) mutationsCount = 9; // 1%
+        //else if (randomPct < 98) mutationsCount = 10; // 1%
+        //else if (randomPct < 99) mutationsCount = 11; // 1%
+        //else mutationsCount = 12; // 1%
+        
         //if (randomPct < 50) return;
         //else if (randomPct < 75) mutationsCount = 1;
         //else mutationsCount = 2;
         //mutationsCount = Rnd.Random.Next(2)+1;
         //mutationsCount = Rnd.Random.Next(3);
         //mutationsCount = Rnd.Random.Next(5) + 1;
-        mutationsCount = 1;
+        const int mutationsCount = 1;
 
         for (var i = 0; i < mutationsCount; i++)
         {
@@ -56,8 +57,7 @@ public static class CommandSpanMutationExt
         //    }
         //}
         int randAddr = Rnd.Random.Next(length + 1);
-        var output = me.MutateAt(ref length, randAddr, inputsCount, allowedOperations,
-            allowedAdjunctOperationsCount);
+        me.MutateAt(ref length, randAddr, inputsCount, allowedOperations, allowedAdjunctOperationsCount);
     }
     private static int MutateAt(this Span<Command> me, ref int length, int addr, byte inputsCount, OpEnum[] allowedOperations, int allowedAdjunctOperationsCount)
     {
@@ -564,11 +564,11 @@ public static class CommandSpanMutationExt
                         me[addr] = new Command(OpEnum.Const, Rnd.Random.Next(21) - 10);
                     }
                 }
-                else if (rnd > 20) //20%
-                {
-                    me[addr] = new Command(OpEnum.Const,
-                        commandAtAddr.ConstValue * (Rnd.Random.NextSingle() * 0.5f + 1f));
-                }
+                //else if (rnd > 20) //20%
+                //{
+                //    me[addr] = new Command(OpEnum.Const,
+                //        commandAtAddr.ConstValue * (Rnd.Random.NextSingle() * 0.5f + 1f));
+                //}
                 else //20%  |25%
                 {
                     me[addr] = new Command(OpEnum.Const,

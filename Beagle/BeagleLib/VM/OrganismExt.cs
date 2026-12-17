@@ -2,7 +2,6 @@
 using BeagleLib.Engine;
 using BeagleLib.Engine.FitFunc;
 using System.Runtime.CompilerServices;
-using BeagleLib.Util;
 
 namespace BeagleLib.VM;
 
